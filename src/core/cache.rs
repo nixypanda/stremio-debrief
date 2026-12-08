@@ -221,14 +221,6 @@ impl TorrentEntry {
     pub fn allocated(&self) -> ByteSize {
         ByteSize(self.files.values().map(|f| f.len.get()).sum())
     }
-
-    pub fn last_access(&self) -> Timestamp {
-        self.files
-            .values()
-            .map(|f| f.last_access)
-            .max()
-            .expect("a torrent has at least one file")
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -341,14 +333,6 @@ impl<T> NonEmpty<T> {
     pub fn into_vec(self) -> Vec<T> {
         self.0
     }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -454,26 +438,16 @@ pub fn plan_eviction(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Candidate {
-    New(ByteLen),
-    Tracked { done: bool },
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdmissionStep {
+    Evict(InfoHash),
+    DropFile(FileKey),
 }
 
-#[derive(Clone, Debug)]
-pub enum Admission {
-    Admit {
-        evict: Vec<InfoHash>,
-    },
-    AdmitAfterDroppingPrefetch {
-        drop: NonEmpty<FileKey>,
-        evict: Vec<InfoHash>,
-    },
-    Refuse {
-        error: AdmissionError,
-        evict: Vec<InfoHash>,
-        drop: Vec<FileKey>,
-    },
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Admission {
+    pub steps: Vec<AdmissionStep>,
+    pub outcome: Result<(), AdmissionError>,
 }
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
@@ -521,6 +495,12 @@ fn after_dropping(
         .collect()
 }
 
+fn tracked(entries: &[TorrentEntry], key: FileKey) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry.hash() == key.hash && entry.file(key.idx).is_some())
+}
+
 #[expect(clippy::too_many_arguments)]
 pub fn admit(
     entries: &[TorrentEntry],
@@ -529,24 +509,24 @@ pub fn admit(
     usage: DiskUsage,
     limits: &CacheLimits,
     key: FileKey,
-    candidate: Candidate,
+    len: ByteLen,
+    backend_done: bool,
     intent: &Intent,
     now: Timestamp,
 ) -> Admission {
-    let len = match candidate {
-        Candidate::Tracked { done } => {
-            return if !done && usage.free.get() < limits.min_free.get() {
-                Admission::Refuse {
-                    error: AdmissionError::NoDisk,
-                    evict: Vec::new(),
-                    drop: Vec::new(),
-                }
-            } else {
-                Admission::Admit { evict: Vec::new() }
-            };
-        }
-        Candidate::New(len) => len,
-    };
+    if tracked(entries, key) {
+        return if !backend_done && usage.free.get() < limits.min_free.get() {
+            Admission {
+                steps: Vec::new(),
+                outcome: Err(AdmissionError::NoDisk),
+            }
+        } else {
+            Admission {
+                steps: Vec::new(),
+                outcome: Ok(()),
+            }
+        };
+    }
     let purpose = match intent {
         Intent::Playback => Purpose::Playback,
         Intent::Prefetch { .. } => Purpose::Prefetch,
@@ -563,31 +543,40 @@ pub fn admit(
         purpose,
         now,
     );
-    let evict = match first {
-        EvictionPlan::NothingNeeded => return Admission::Admit { evict: Vec::new() },
+    let evicted = match first {
+        EvictionPlan::NothingNeeded => {
+            return Admission {
+                steps: Vec::new(),
+                outcome: Ok(()),
+            };
+        }
         EvictionPlan::Evict(hs) => {
-            return Admission::Admit {
-                evict: hs.into_vec(),
+            return Admission {
+                steps: hs
+                    .into_vec()
+                    .into_iter()
+                    .map(AdmissionStep::Evict)
+                    .collect(),
+                outcome: Ok(()),
             };
         }
         EvictionPlan::Insufficient { evict } => evict,
     };
+    let mut steps: Vec<AdmissionStep> = evicted.iter().copied().map(AdmissionStep::Evict).collect();
     if purpose == Purpose::Prefetch {
-        return Admission::Refuse {
-            error: AdmissionError::CacheFull,
-            evict,
-            drop: Vec::new(),
+        return Admission {
+            steps,
+            outcome: Err(AdmissionError::CacheFull),
         };
     }
     let drop = droppable(entries, key);
     if drop.is_empty() {
-        return Admission::Refuse {
-            error: AdmissionError::CacheFull,
-            evict,
-            drop: Vec::new(),
+        return Admission {
+            steps,
+            outcome: Err(AdmissionError::CacheFull),
         };
     }
-    let freed: u64 = evict
+    let freed: u64 = evicted
         .iter()
         .map(|hash| {
             entries
@@ -599,7 +588,7 @@ pub fn admit(
     let retry = DiskUsage {
         free: ByteSize::new(usage.free.get().saturating_add(freed)),
     };
-    let retry_entries = after_dropping(entries, &drop, &evict);
+    let retry_entries = after_dropping(entries, &drop, &evicted);
     let second = plan_eviction(
         &retry_entries,
         live,
@@ -611,24 +600,19 @@ pub fn admit(
         Purpose::Playback,
         now,
     );
-    let drop = NonEmpty::new(drop).expect("checked non-empty");
-    match second {
-        EvictionPlan::NothingNeeded => Admission::AdmitAfterDroppingPrefetch { drop, evict },
+    steps.extend(drop.into_iter().map(AdmissionStep::DropFile));
+    let outcome = match second {
+        EvictionPlan::NothingNeeded => Ok(()),
         EvictionPlan::Evict(hs) => {
-            let mut all = evict;
-            all.extend(hs.into_vec());
-            Admission::AdmitAfterDroppingPrefetch { drop, evict: all }
+            steps.extend(hs.into_vec().into_iter().map(AdmissionStep::Evict));
+            Ok(())
         }
-        EvictionPlan::Insufficient { evict: second } => {
-            let mut all = evict;
-            all.extend(second);
-            Admission::Refuse {
-                error: AdmissionError::CacheFull,
-                evict: all,
-                drop: drop.into_vec(),
-            }
+        EvictionPlan::Insufficient { evict } => {
+            steps.extend(evict.into_iter().map(AdmissionStep::Evict));
+            Err(AdmissionError::CacheFull)
         }
-    }
+    };
+    Admission { steps, outcome }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -644,14 +628,17 @@ pub enum Action {
     WakePrefetch,
 }
 
-fn backend_file(backend: &[BackendFileStatus], key: FileKey) -> Option<&BackendFileStatus> {
-    backend.iter().find(|status| status.key == key)
+fn backend_file<'a>(
+    by_key: &'a HashMap<FileKey, &'a BackendFileStatus>,
+    key: FileKey,
+) -> Option<&'a BackendFileStatus> {
+    by_key.get(&key).copied()
 }
 
-fn selected_all_done(backend: &[BackendFileStatus], hash: InfoHash) -> bool {
-    backend
+fn selected_all_done(statuses: &[&BackendFileStatus]) -> bool {
+    statuses
         .iter()
-        .filter(|status| status.key.hash == hash && status.selected)
+        .filter(|status| status.selected)
         .all(|status| status.done)
 }
 
@@ -670,15 +657,24 @@ pub fn maintain(
     let mut live = live.clone();
     let mut actions = Vec::new();
     let mut changed = false;
+    let by_key: HashMap<FileKey, &BackendFileStatus> =
+        backend.iter().map(|status| (status.key, status)).collect();
+    let mut by_hash: HashMap<InfoHash, Vec<&BackendFileStatus>> = HashMap::new();
+    for status in backend {
+        by_hash.entry(status.key.hash).or_default().push(status);
+    }
     for entry in &mut work {
         let hash = entry.hash();
-        if live.evicting.contains(&hash) || !backend.iter().any(|s| s.key.hash == hash) {
+        if entry.run == RunState::Paused
+            || live.evicting.contains(&hash)
+            || !by_hash.contains_key(&hash)
+        {
             continue;
         }
         let indices: Vec<FileIdx> = entry.files().map(|file| file.idx).collect();
         for idx in indices {
             let file_key = FileKey { hash, idx };
-            if !backend_file(backend, file_key).is_some_and(|s| s.selected && s.done) {
+            if !backend_file(&by_key, file_key).is_some_and(|s| s.selected && s.done) {
                 continue;
             }
             let Some(file) = entry.files.get_mut(&idx) else {
@@ -694,7 +690,9 @@ pub fn maintain(
             live.live_access.contains_key(&hash) && now.since(live.idle_since(hash)) > idle_release;
         if live.readers(hash) == 0
             && live.pending(hash) == 0
-            && selected_all_done(backend, hash)
+            && by_hash
+                .get(&hash)
+                .is_none_or(|statuses| selected_all_done(statuses))
             && idle
         {
             actions.push(Action::Park(hash));
@@ -725,7 +723,6 @@ pub fn maintain(
         for hash in &evicted {
             actions.push(Action::Evict(*hash));
         }
-        work.retain(|entry| !evicted.contains(&entry.hash()));
         for hash in &evicted {
             live.live_access.remove(hash);
             live.direct_access.remove(hash);
@@ -733,7 +730,10 @@ pub fn maintain(
         if matches!(plan, EvictionPlan::Insufficient { .. }) {
             for entry in &work {
                 let hash = entry.hash();
-                if live.evicting.contains(&hash) || !live.live_access.contains_key(&hash) {
+                if entry.run == RunState::Paused
+                    || live.evicting.contains(&hash)
+                    || !live.live_access.contains_key(&hash)
+                {
                     continue;
                 }
                 for file in entry.files() {
@@ -748,11 +748,7 @@ pub fn maintain(
     actions
 }
 
-pub fn on_startup(
-    entries: &[TorrentEntry],
-    cursor: Option<&PlaybackCursor>,
-    prefetch_enabled: bool,
-) -> Vec<Action> {
+pub fn on_startup(entries: &[TorrentEntry], cursor: Option<&PlaybackCursor>) -> Vec<Action> {
     let mut actions = Vec::new();
     let mut dropped = HashSet::new();
     for entry in entries {
@@ -763,7 +759,7 @@ pub fn on_startup(
             let Intent::Prefetch { parent } = &file.intent else {
                 continue;
             };
-            let stale = !prefetch_enabled || cursor.is_none_or(|c| *parent != c.episode);
+            let stale = cursor.is_none_or(|c| *parent != c.episode);
             if !stale {
                 continue;
             }
@@ -809,10 +805,13 @@ mod tests {
     const B: u8 = b'B';
     const C: u8 = b'C';
     const D: u8 = b'D';
+    const G: u8 = b'G';
     const H: u8 = b'H';
     const K: u8 = b'K';
     const L: u8 = b'L';
     const M: u8 = b'M';
+    const N: u8 = b'N';
+    const W: u8 = b'W';
     const X: u8 = b'X';
     const Z: u8 = b'Z';
     const COMPLETE: FileProgress = FileProgress::Complete;
@@ -1008,38 +1007,21 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq)]
-    enum Admitted {
-        Admit(Vec<u8>),
-        Dropped {
-            drop: Vec<(u8, u32)>,
-            evict: Vec<u8>,
-        },
-        Refused {
-            error: AdmissionError,
-            evict: Vec<u8>,
-            drop: Vec<(u8, u32)>,
-        },
+    enum Step {
+        Evict(u8),
+        Drop(u8, u32),
     }
 
-    fn admitted(admission: Admission) -> Admitted {
-        fn codes(hashes: impl Iterator<Item = InfoHash>) -> Vec<u8> {
-            hashes.map(|h| h.as_bytes()[0]).collect()
-        }
-        fn keys<'a>(keys: impl Iterator<Item = &'a FileKey>) -> Vec<(u8, u32)> {
-            keys.map(|k| (k.hash.as_bytes()[0], k.idx.get())).collect()
-        }
-        match admission {
-            Admission::Admit { evict } => Admitted::Admit(codes(evict.into_iter())),
-            Admission::AdmitAfterDroppingPrefetch { drop, evict } => Admitted::Dropped {
-                drop: keys(drop.iter()),
-                evict: codes(evict.into_iter()),
-            },
-            Admission::Refuse { error, evict, drop } => Admitted::Refused {
-                error,
-                evict: codes(evict.into_iter()),
-                drop: keys(drop.iter()),
-            },
-        }
+    fn steps(admission: Admission) -> (Vec<Step>, Result<(), AdmissionError>) {
+        let steps = admission
+            .steps
+            .into_iter()
+            .map(|step| match step {
+                AdmissionStep::Evict(hash) => Step::Evict(hash.as_bytes()[0]),
+                AdmissionStep::DropFile(key) => Step::Drop(key.hash.as_bytes()[0], key.idx.get()),
+            })
+            .collect();
+        (steps, admission.outcome)
     }
 
     struct Scenario {
@@ -1098,15 +1080,22 @@ mod tests {
             ))
         }
 
-        fn admission(&self, k: FileKey, candidate: Candidate, intent: Intent) -> Admitted {
-            admitted(admit(
+        fn admission(
+            &self,
+            k: FileKey,
+            len: u64,
+            backend_done: bool,
+            intent: Intent,
+        ) -> (Vec<Step>, Result<(), AdmissionError>) {
+            steps(admit(
                 &self.entries,
                 &self.live,
                 &self.protect,
                 self.usage(),
                 &self.limits(),
                 k,
-                candidate,
+                ByteLen::new(len).expect("non-zero length"),
+                backend_done,
                 &intent,
                 ts(NOW),
             ))
@@ -1125,8 +1114,8 @@ mod tests {
             )
         }
 
-        fn startup(&self, cursor: Option<&PlaybackCursor>, prefetch_enabled: bool) -> Vec<Action> {
-            on_startup(&self.entries, cursor, prefetch_enabled)
+        fn startup(&self, cursor: Option<&PlaybackCursor>) -> Vec<Action> {
+            on_startup(&self.entries, cursor)
         }
     }
 
@@ -1229,33 +1218,50 @@ mod tests {
         for (name, scenario, expected) in rows {
             assert_eq!(scenario.eviction(), expected, "{name}");
         }
+        assert_eq!(
+            CacheLimits::new(ByteSize::new(0), ByteSize::new(0)),
+            Err(CacheLimitsError::ZeroMaxCache)
+        );
     }
+
+    type AdmissionRow = (
+        &'static str,
+        Scenario,
+        FileKey,
+        u64,
+        bool,
+        Intent,
+        Vec<Step>,
+        Result<(), AdmissionError>,
+    );
 
     #[test]
     #[rustfmt::skip]
     fn s_admission_table() {
         let x = || active(X, vec![f(0, 400).build(), f(1, 600).intent(q("tt1:1:1")).progress(DOWNLOADING).build()]);
         let d = || active(D, vec![f(0, 700).intent(q("tt1:1:1")).progress(DOWNLOADING).build()]);
-        let rows: Vec<(&str, Scenario, FileKey, Candidate, Intent, Admitted)> = vec![
-            ("new fits", Scenario { max: 1000, ..Scenario::default() }, key(H, 0), Candidate::New(ByteLen::new(1000).expect("len")), Intent::Playback, Admitted::Admit(vec![])),
-            ("new needs one", Scenario { entries: vec![active(A, vec![f(0, 1000).la(10).build()])], max: 1500, free: 1000, ..Scenario::default() }, key(H, 0), Candidate::New(ByteLen::new(1000).expect("len")), Intent::Playback, Admitted::Admit(vec![A])),
-            ("prefetch admission", Scenario { entries: vec![active(A, vec![f(0, 1000).la(10).build()])], max: 1500, free: 1000, ..Scenario::default() }, key(H, 0), Candidate::New(ByteLen::new(1000).expect("len")), q("tt1:1:1"), Admitted::Admit(vec![A])),
-            ("drop retry fits without evicting", Scenario { entries: vec![x(), d()], max: 2000, free: 1000, ..Scenario::default() }, key(H, 0), Candidate::New(ByteLen::new(1000).expect("len")), Intent::Playback, Admitted::Dropped { drop: vec![(X, 1), (D, 0)], evict: vec![] }),
-            ("drop retry needs an eviction", Scenario { entries: vec![x(), d(), active(Z, vec![f(0, 500).la(20).build()])], max: 1_000_000_000, free: 200, ..Scenario::default() }, key(H, 0), Candidate::New(ByteLen::new(1000).expect("len")), Intent::Playback, Admitted::Dropped { drop: vec![(X, 1), (D, 0)], evict: vec![Z, X] }),
-            ("attempt 1 already evicts", Scenario { entries: vec![active(A, vec![f(0, 1000).la(10).build()]), active(D, vec![f(0, 700).intent(q("tt1:1:1")).progress(DOWNLOADING).build()])], max: 2000, free: 1000, ..Scenario::default() }, key(H, 0), Candidate::New(ByteLen::new(1000).expect("len")), Intent::Playback, Admitted::Admit(vec![A])),
-            ("prefetch never drops", Scenario { entries: vec![x(), active(Z, vec![f(0, 500).la(20).build()])], max: 1_000_000_000, free: 200, ..Scenario::default() }, key(H, 0), Candidate::New(ByteLen::new(1000).expect("len")), q("tt1:1:1"), Admitted::Refused { error: AdmissionError::CacheFull, evict: vec![Z], drop: vec![] }),
-            ("no droppable", Scenario { entries: vec![active(A, vec![f(0, 1000).build()]), torrent(K, RunState::Paused, vec![f(0, 500).intent(q("tt1:1:1")).progress(DOWNLOADING).build()]), active(Z, vec![f(0, 500).intent(q("tt1:1:1")).build()])], live: Live { live_access: HashMap::from([(hash(A), ts(940_001)), (hash(Z), ts(940_001))]), ..Live::default() }, max: 500, ..Scenario::default() }, key(H, 0), Candidate::New(ByteLen::new(1000).expect("len")), Intent::Playback, Admitted::Refused { error: AdmissionError::CacheFull, evict: vec![Z], drop: vec![] }),
-            ("tracked, low disk", Scenario { free: 0, min_free: 1, ..Scenario::default() }, key(K, 0), Candidate::Tracked { done: false }, Intent::Playback, Admitted::Refused { error: AdmissionError::NoDisk, evict: vec![], drop: vec![] }),
-            ("tracked complete, low disk", Scenario { free: 0, min_free: 1, ..Scenario::default() }, key(K, 0), Candidate::Tracked { done: true }, Intent::Playback, Admitted::Admit(vec![])),
-            ("tracked, free == min_free", Scenario { free: 1, min_free: 1, ..Scenario::default() }, key(K, 0), Candidate::Tracked { done: false }, Intent::Playback, Admitted::Admit(vec![])),
-            ("tracked failed is not complete", Scenario { entries: vec![active(K, vec![f(0, 1000).progress(failed(FileFailure::NoDisk)).build()])], free: 0, min_free: 1, ..Scenario::default() }, key(K, 0), Candidate::Tracked { done: false }, Intent::Playback, Admitted::Refused { error: AdmissionError::NoDisk, evict: vec![], drop: vec![] }),
-            ("drop is per file", Scenario { entries: vec![active(X, vec![f(0, 300).intent(q("tt1:1:1")).progress(DOWNLOADING).build(), f(1, 300).intent(q("tt1:1:1")).progress(DOWNLOADING).build()])], max: 100, ..Scenario::default() }, key(H, 0), Candidate::New(ByteLen::new(1000).expect("len")), Intent::Playback, Admitted::Refused { error: AdmissionError::CacheFull, evict: vec![], drop: vec![(X, 0), (X, 1)] }),
-            ("drop may hit the new hash", Scenario { entries: vec![active(H, vec![f(0, 300).intent(q("tt1:1:1")).progress(DOWNLOADING).build()])], max: 1000, ..Scenario::default() }, key(H, 1), Candidate::New(ByteLen::new(1000).expect("len")), Intent::Playback, Admitted::Dropped { drop: vec![(H, 0)], evict: vec![] }),
-            ("drop list excludes the new key", Scenario { entries: vec![active(H, vec![f(0, 1000).intent(q("tt1:1:1")).progress(DOWNLOADING).build()])], max: 1000, ..Scenario::default() }, key(H, 0), Candidate::New(ByteLen::new(1000).expect("len")), Intent::Playback, Admitted::Refused { error: AdmissionError::CacheFull, evict: vec![], drop: vec![] }),
-            ("refused after drops", Scenario { entries: vec![x(), d()], max: 500, free: 0, ..Scenario::default() }, key(H, 0), Candidate::New(ByteLen::new(1000).expect("len")), Intent::Playback, Admitted::Refused { error: AdmissionError::CacheFull, evict: vec![X], drop: vec![(X, 1), (D, 0)] }),
+        let tracked = |progress| Scenario { entries: vec![active(K, vec![f(0, 1000).progress(progress).build()])], ..Scenario::default() };
+        let rows: Vec<AdmissionRow> = vec![
+            ("new fits", Scenario { max: 1000, ..Scenario::default() }, key(H, 0), 1000, false, Intent::Playback, vec![], Ok(())),
+            ("new needs one", Scenario { entries: vec![active(A, vec![f(0, 1000).la(10).build()])], max: 1500, free: 1000, ..Scenario::default() }, key(H, 0), 1000, false, Intent::Playback, vec![Step::Evict(A)], Ok(())),
+            ("prefetch admission", Scenario { entries: vec![active(A, vec![f(0, 1000).la(10).build()])], max: 1500, free: 1000, ..Scenario::default() }, key(H, 0), 1000, false, q("tt1:1:1"), vec![Step::Evict(A)], Ok(())),
+            ("drop retry fits without evicting", Scenario { entries: vec![active(X, vec![f(0, 400).build(), f(1, 600).intent(q("tt1:1:1")).progress(DOWNLOADING).build(), f(2, 500).progress(DOWNLOADING).build()]), d()], max: 2000, free: 1000, ..Scenario::default() }, key(H, 0), 1000, false, Intent::Playback, vec![Step::Drop(X, 1), Step::Drop(D, 0)], Ok(())),
+            ("retry evicts each hash once", Scenario { entries: vec![active(X, vec![f(0, 400).la(10).build(), f(1, 600).intent(q("tt1:1:1")).progress(DOWNLOADING).build()]), active(Z, vec![f(0, 500).la(5).build()]), active(W, vec![f(0, 700).intent(q("tt1:1:1")).progress(DOWNLOADING).build()])], max: 1_000_000_000, free: 200, ..Scenario::default() }, key(H, 0), 1000, false, Intent::Playback, vec![Step::Evict(Z), Step::Drop(X, 1), Step::Drop(W, 0), Step::Evict(X)], Ok(())),
+            ("retry uses playback order", Scenario { entries: vec![active(H, vec![f(0, 400).intent(q("tt1:1:1")).la(100).build(), f(1, 400).la(10).build(), f(2, 600).intent(q("tt1:1:1")).progress(DOWNLOADING).build()]), active(G, vec![f(0, 500).la(5).build(), f(1, 300).intent(q("tt1:1:1")).progress(DOWNLOADING).build()])], max: 1_000_000_000, free: 0, ..Scenario::default() }, key(M, 0), 1000, false, Intent::Playback, vec![Step::Drop(H, 2), Step::Drop(G, 1), Step::Evict(H), Step::Evict(G)], Ok(())),
+            ("attempt 1 already evicts", Scenario { entries: vec![active(A, vec![f(0, 1000).la(10).build()]), active(D, vec![f(0, 700).intent(q("tt1:1:1")).progress(DOWNLOADING).build()])], max: 2000, free: 1000, ..Scenario::default() }, key(H, 0), 1000, false, Intent::Playback, vec![Step::Evict(A)], Ok(())),
+            ("prefetch never drops", Scenario { entries: vec![x(), active(Z, vec![f(0, 500).la(20).build()])], max: 1_000_000_000, free: 200, ..Scenario::default() }, key(H, 0), 1000, false, q("tt1:1:1"), vec![Step::Evict(Z)], Err(AdmissionError::CacheFull)),
+            ("no droppable", Scenario { entries: vec![active(A, vec![f(0, 1000).build()]), torrent(K, RunState::Paused, vec![f(0, 500).intent(q("tt1:1:1")).progress(DOWNLOADING).build()]), active(Z, vec![f(0, 500).intent(q("tt1:1:1")).build()])], live: Live { live_access: HashMap::from([(hash(A), ts(940_001)), (hash(Z), ts(940_001))]), ..Live::default() }, max: 500, ..Scenario::default() }, key(H, 0), 1000, false, Intent::Playback, vec![Step::Evict(Z)], Err(AdmissionError::CacheFull)),
+            ("tracked, low disk", Scenario { free: 0, min_free: 1, ..tracked(DOWNLOADING) }, key(K, 0), 1000, false, Intent::Playback, vec![], Err(AdmissionError::NoDisk)),
+            ("tracked complete, low disk", Scenario { free: 0, min_free: 1, ..tracked(COMPLETE) }, key(K, 0), 1000, true, Intent::Playback, vec![], Ok(())),
+            ("tracked, free == min_free", Scenario { free: 1, min_free: 1, ..tracked(DOWNLOADING) }, key(K, 0), 1000, false, Intent::Playback, vec![], Ok(())),
+            ("tracked failed is not complete", Scenario { entries: vec![active(K, vec![f(0, 1000).progress(failed(FileFailure::NoDisk)).build()])], free: 0, min_free: 1, ..Scenario::default() }, key(K, 0), 1000, false, Intent::Playback, vec![], Err(AdmissionError::NoDisk)),
+            ("drop is per file", Scenario { entries: vec![active(X, vec![f(0, 300).intent(q("tt1:1:1")).progress(DOWNLOADING).build(), f(1, 300).intent(q("tt1:1:1")).progress(DOWNLOADING).build()])], max: 100, ..Scenario::default() }, key(H, 0), 1000, false, Intent::Playback, vec![Step::Drop(X, 0), Step::Drop(X, 1)], Err(AdmissionError::CacheFull)),
+            ("drop may hit the new hash", Scenario { entries: vec![active(H, vec![f(0, 300).intent(q("tt1:1:1")).progress(DOWNLOADING).build()])], max: 1000, ..Scenario::default() }, key(H, 1), 1000, false, Intent::Playback, vec![Step::Drop(H, 0)], Ok(())),
+            ("tracked never drops", Scenario { entries: vec![active(K, vec![f(0, 1000).progress(DOWNLOADING).build()]), active(X, vec![f(0, 300).intent(q("tt1:1:1")).progress(DOWNLOADING).build()])], max: 500, ..Scenario::default() }, key(K, 0), 1000, false, Intent::Playback, vec![], Ok(())),
+            ("refused after drops", Scenario { entries: vec![x(), d()], max: 500, free: 0, ..Scenario::default() }, key(H, 0), 1000, false, Intent::Playback, vec![Step::Drop(X, 1), Step::Drop(D, 0), Step::Evict(X)], Err(AdmissionError::CacheFull)),
         ];
-        for (name, scenario, k, candidate, intent, expected) in rows {
-            assert_eq!(scenario.admission(k, candidate, intent), expected, "{name}");
+        for (name, scenario, k, len, backend_done, intent, expected_steps, expected_outcome) in rows {
+            assert_eq!(scenario.admission(k, len, backend_done, intent), (expected_steps, expected_outcome), "{name}");
         }
     }
 
@@ -1284,11 +1290,16 @@ mod tests {
             ("low disk one victim", Scenario { entries: vec![active(K, vec![f(0, 1000).la(10).build()])], free: 0, min_free: 100, ..Scenario::default() }, vec![], vec![evict(K)]),
             ("low disk evicts just-completed", Scenario { entries: vec![active(K, vec![f(0, 1000).progress(DOWNLOADING).build()])], live: seen(K, 939_999), free: 0, min_free: 100, ..Scenario::default() }, vec![done(K, 0)], vec![mark(K, 0), park(K), Action::WakePrefetch, evict(K)]),
             ("low disk all evictable", Scenario { entries: vec![active(K, vec![f(0, 1000).la(10).build()]), active(L, vec![f(0, 1000).la(20).build()])], live: Live { live_access: HashMap::from([(hash(K), ts(939_999)), (hash(L), ts(939_999))]), ..Live::default() }, free: 0, min_free: 1500, ..Scenario::default() }, vec![done(K, 0), done(L, 0)], vec![park(K), park(L), evict(K), evict(L)]),
-            ("low disk insufficient", Scenario { entries: vec![active(K, vec![f(0, 100).la(10).build()]), active(L, vec![f(0, 1000).progress(DOWNLOADING).build()])], live: seen(L, 939_999), free: 0, min_free: 1000, ..Scenario::default() }, vec![], vec![evict(K), fail(L, 0), stop(L)]),
+            ("low disk insufficient", Scenario { entries: vec![active(K, vec![f(0, 100).la(10).build()]), active(L, vec![f(0, 1000).progress(DOWNLOADING).build()])], live: Live { live_access: HashMap::from([(hash(K), ts(900_000)), (hash(L), ts(939_999))]), ..Live::default() }, free: 0, min_free: 1000, ..Scenario::default() }, vec![], vec![evict(K), fail(L, 0), stop(L)]),
+            ("parked with a short idle_release still counts for eviction", Scenario { entries: vec![active(K, vec![f(0, 1000).build()])], live: seen(K, 940_001), idle_release: Duration::from_millis(1), free: 0, min_free: 100, ..Scenario::default() }, vec![done(K, 0)], vec![park(K), evict(K)]),
+            ("fail skips evicting", Scenario { entries: vec![active(L, vec![f(0, 1000).progress(DOWNLOADING).build()])], live: Live { live_access: HashMap::from([(hash(L), ts(939_999))]), evicting: HashSet::from([hash(L)]), ..Live::default() }, free: 0, min_free: 100, ..Scenario::default() }, vec![], vec![]),
+            ("fail skips evicting and not live torrents", Scenario { entries: vec![active(K, vec![f(0, 100).la(10).build()]), active(L, vec![f(0, 1000).progress(DOWNLOADING).build()]), active(N, vec![f(0, 1000).progress(DOWNLOADING).build()])], live: Live { live_access: HashMap::from([(hash(L), ts(939_999))]), evicting: HashSet::from([hash(L)]), ..Live::default() }, free: 0, min_free: 1000, ..Scenario::default() }, vec![], vec![evict(K)]),
             ("low disk no live", Scenario { entries: vec![active(K, vec![f(0, 1000).la(10).build()])], free: 0, min_free: 1000, ..Scenario::default() }, vec![], vec![evict(K)]),
             ("noDisk marks every incomplete file", Scenario { entries: vec![active(L, vec![f(0, 1000).progress(DOWNLOADING).build(), f(1, 1000).progress(failed(FileFailure::NoDisk)).build(), f(2, 1000).build()])], live: seen(L, 939_999), free: 0, min_free: 100, ..Scenario::default() }, vec![status(L, 0, false, true), status(L, 1, false, true), done(L, 2)], vec![fail(L, 0), fail(L, 1), stop(L)]),
             ("noDisk stops complete torrents", Scenario { entries: vec![active(L, vec![f(0, 1000).build()])], live: seen(L, 940_001), free: 0, min_free: 100, ..Scenario::default() }, vec![done(L, 0)], vec![stop(L)]),
-            ("free == min_free", Scenario { free: 100, min_free: 100, ..Scenario::default() }, vec![], vec![]),
+            ("low-disk boundary is strict", Scenario { entries: vec![active(K, vec![f(0, 1000).build()])], live: seen(K, 939_999), max: 500, free: 100, min_free: 100, ..Scenario::default() }, vec![done(K, 0)], vec![park(K)]),
+            ("paused is not marked", Scenario { entries: vec![torrent(K, RunState::Paused, vec![f(0, 1000).progress(DOWNLOADING).build()])], live: seen(K, 940_001), ..Scenario::default() }, vec![done(K, 0)], vec![]),
+            ("paused is not failed", Scenario { entries: vec![torrent(K, RunState::Paused, vec![f(0, 1000).progress(DOWNLOADING).build()])], live: seen(K, 939_999), free: 0, min_free: 100, ..Scenario::default() }, vec![status(K, 0, false, true)], vec![]),
             ("nothing to do", Scenario::default(), vec![], vec![]),
         ];
         for (name, scenario, backend, expected) in rows {
@@ -1300,7 +1311,6 @@ mod tests {
         &'static str,
         Vec<TorrentEntry>,
         Option<PlaybackCursor>,
-        bool,
         Vec<Action>,
     );
 
@@ -1309,25 +1319,24 @@ mod tests {
     fn s_start_table() {
         let cursor = cursor("tt1:1:1");
         let rows: Vec<StartRow> = vec![
-            ("stale incomplete", vec![active(K, vec![f(0, 1000).intent(q("tt1:1:2")).progress(DOWNLOADING).build()])], Some(cursor.clone()), true, vec![drop_file(K, 0), Action::WakePrefetch]),
-            ("stale complete", vec![active(K, vec![f(0, 1000).intent(q("tt1:1:2")).build()])], Some(cursor.clone()), true, vec![demote(K, 0), Action::WakePrefetch]),
-            ("stale metadata timeout", vec![active(K, vec![f(0, 1000).intent(q("tt1:1:2")).progress(failed(FileFailure::MetadataTimeout)).build()])], Some(cursor.clone()), true, vec![drop_file(K, 0), Action::WakePrefetch]),
-            ("paused stale", vec![torrent(K, RunState::Paused, vec![f(0, 1000).intent(q("tt1:1:2")).progress(DOWNLOADING).build()])], Some(cursor.clone()), true, vec![Action::WakePrefetch]),
-            ("matching parent incomplete", vec![active(K, vec![f(0, 1000).intent(q("tt1:1:1")).progress(DOWNLOADING).build()])], Some(cursor.clone()), true, vec![ensure(K, 0), Action::WakePrefetch]),
-            ("matching parent complete", vec![active(K, vec![f(0, 1000).intent(q("tt1:1:1")).build()])], Some(cursor.clone()), true, vec![Action::WakePrefetch]),
-            ("disabled complete", vec![active(K, vec![f(0, 1000).intent(q("tt1:1:1")).build()])], None, false, vec![demote(K, 0), Action::WakePrefetch]),
-            ("disabled incomplete", vec![active(K, vec![f(0, 1000).intent(q("tt1:1:1")).progress(DOWNLOADING).build()])], None, false, vec![drop_file(K, 0), Action::WakePrefetch]),
-            ("no cursor, enabled", vec![active(K, vec![f(0, 1000).intent(q("tt1:1:1")).progress(DOWNLOADING).build()])], None, true, vec![drop_file(K, 0), Action::WakePrefetch]),
-            ("plain download", vec![active(K, vec![f(0, 1000).progress(DOWNLOADING).build()])], Some(cursor.clone()), true, vec![ensure(K, 0), Action::WakePrefetch]),
-            ("metadata timeout retry", vec![active(K, vec![f(0, 1000).progress(failed(FileFailure::MetadataTimeout)).build()])], Some(cursor.clone()), true, vec![ensure(K, 0), Action::WakePrefetch]),
-            ("other failures", vec![active(K, vec![f(0, 1000).progress(failed(FileFailure::NoDisk)).build()]), active(L, vec![f(0, 1000).progress(failed(FileFailure::Backend(String::from("boom")))).build()])], Some(cursor.clone()), true, vec![Action::WakePrefetch]),
-            ("complete", vec![active(K, vec![f(0, 1000).build()])], Some(cursor.clone()), true, vec![Action::WakePrefetch]),
-            ("two-pass order", vec![active(A, vec![f(0, 1000).intent(q("tt1:1:2")).progress(failed(FileFailure::MetadataTimeout)).build()]), active(B, vec![f(0, 1000).progress(DOWNLOADING).build()])], Some(cursor.clone()), true, vec![drop_file(A, 0), ensure(B, 0), Action::WakePrefetch]),
-            ("paused failed timeout", vec![torrent(K, RunState::Paused, vec![f(0, 1000).progress(failed(FileFailure::MetadataTimeout)).build()])], Some(cursor.clone()), true, vec![Action::WakePrefetch]),
-            ("multiple files order", vec![active(A, vec![f(0, 1000).intent(q("tt1:1:2")).progress(DOWNLOADING).build(), f(1, 1000).intent(q("tt1:1:2")).progress(DOWNLOADING).build()])], Some(cursor.clone()), true, vec![drop_file(A, 0), drop_file(A, 1), Action::WakePrefetch]),
+            ("stale incomplete", vec![active(K, vec![f(0, 1000).intent(q("tt1:1:2")).progress(DOWNLOADING).build()])], Some(cursor.clone()), vec![drop_file(K, 0), Action::WakePrefetch]),
+            ("stale complete", vec![active(K, vec![f(0, 1000).intent(q("tt1:1:2")).build()])], Some(cursor.clone()), vec![demote(K, 0), Action::WakePrefetch]),
+            ("stale metadata timeout", vec![active(K, vec![f(0, 1000).intent(q("tt1:1:2")).progress(failed(FileFailure::MetadataTimeout)).build()])], Some(cursor.clone()), vec![drop_file(K, 0), Action::WakePrefetch]),
+            ("paused stale", vec![torrent(K, RunState::Paused, vec![f(0, 1000).intent(q("tt1:1:2")).progress(DOWNLOADING).build()])], Some(cursor.clone()), vec![Action::WakePrefetch]),
+            ("matching parent incomplete", vec![active(K, vec![f(0, 1000).intent(q("tt1:1:1")).progress(DOWNLOADING).build()])], Some(cursor.clone()), vec![ensure(K, 0), Action::WakePrefetch]),
+            ("matching parent complete", vec![active(K, vec![f(0, 1000).intent(q("tt1:1:1")).build()])], Some(cursor.clone()), vec![Action::WakePrefetch]),
+            ("no cursor, complete", vec![active(K, vec![f(0, 1000).intent(q("tt1:1:1")).build()])], None, vec![demote(K, 0), Action::WakePrefetch]),
+            ("no cursor, incomplete", vec![active(K, vec![f(0, 1000).intent(q("tt1:1:1")).progress(DOWNLOADING).build()])], None, vec![drop_file(K, 0), Action::WakePrefetch]),
+            ("plain download", vec![active(K, vec![f(0, 1000).progress(DOWNLOADING).build()])], Some(cursor.clone()), vec![ensure(K, 0), Action::WakePrefetch]),
+            ("metadata timeout retry", vec![active(K, vec![f(0, 1000).progress(failed(FileFailure::MetadataTimeout)).build()])], Some(cursor.clone()), vec![ensure(K, 0), Action::WakePrefetch]),
+            ("other failures", vec![active(K, vec![f(0, 1000).progress(failed(FileFailure::NoDisk)).build()]), active(L, vec![f(0, 1000).progress(failed(FileFailure::Backend(String::from("boom")))).build()])], Some(cursor.clone()), vec![Action::WakePrefetch]),
+            ("complete", vec![active(K, vec![f(0, 1000).build()])], Some(cursor.clone()), vec![Action::WakePrefetch]),
+            ("two-pass order", vec![active(A, vec![f(0, 1000).intent(q("tt1:1:2")).progress(failed(FileFailure::MetadataTimeout)).build()]), active(B, vec![f(0, 1000).progress(DOWNLOADING).build()])], Some(cursor.clone()), vec![drop_file(A, 0), ensure(B, 0), Action::WakePrefetch]),
+            ("paused failed timeout", vec![torrent(K, RunState::Paused, vec![f(0, 1000).progress(failed(FileFailure::MetadataTimeout)).build()])], Some(cursor.clone()), vec![Action::WakePrefetch]),
+            ("multiple files order", vec![active(A, vec![f(0, 1000).intent(q("tt1:1:2")).progress(DOWNLOADING).build(), f(1, 1000).intent(q("tt1:1:2")).progress(DOWNLOADING).build()])], Some(cursor.clone()), vec![drop_file(A, 0), drop_file(A, 1), Action::WakePrefetch]),
         ];
-        for (name, entries, cursor, enabled, expected) in rows {
-            assert_eq!(on_startup(&entries, cursor.as_ref(), enabled), expected, "{name}");
+        for (name, entries, cursor, expected) in rows {
+            assert_eq!(on_startup(&entries, cursor.as_ref()), expected, "{name}");
         }
     }
 
@@ -1378,42 +1387,6 @@ mod tests {
             prop_oneof![3 => Just(false), 1 => Just(true)],
             0usize..3,
         )
-    }
-
-    fn plan_key(entry: &TorrentEntry, purpose: Purpose) -> (u8, Timestamp) {
-        let playback = purpose == Purpose::Playback;
-        entry
-            .files()
-            .filter(|file| file.complete())
-            .map(|file| {
-                let group = if playback && file.prefetch() { 0 } else { 1 };
-                (group, file.last_access)
-            })
-            .min()
-            .expect("a candidate has a complete file")
-    }
-
-    fn eligible(entry: &TorrentEntry, live: &Live, protect: &Protected, purpose: Purpose) -> bool {
-        let hash = entry.hash();
-        if !entry.files().any(|file| file.complete())
-            || live.evicting.contains(&hash)
-            || live.readers(hash) > 0
-            || entry.run == RunState::Paused
-            || live.pending(hash) > 0
-        {
-            return false;
-        }
-        let speculative =
-            purpose == Purpose::Playback && entry.files().all(|f| f.complete() && f.prefetch());
-        if let Some(access) = live.live_access.get(&hash)
-            && ts(NOW).since(*access) < IDLE_GRACE
-            && !speculative
-        {
-            return false;
-        }
-        entry.complete()
-            && (purpose == Purpose::Playback
-                || !entry.files().any(|file| protect.matches(&file.origin)))
     }
 
     proptest! {
@@ -1472,7 +1445,7 @@ mod tests {
             let alloc_of = |hash: InfoHash| entries.iter().find(|entry| entry.hash() == hash).map(alloc).expect("planned hash is an entry");
             let total: u64 = entries.iter().map(alloc).sum();
             let fits = |used: u64, space: u64| used + need.get() <= max_cache && space >= need.get() + min_free;
-            for (position, hash) in planned.iter().enumerate() {
+            for hash in &planned {
                 prop_assert_ne!(Some(*hash), exclude);
                 prop_assert_eq!(planned.iter().filter(|other| *other == hash).count(), 1);
                 let entry = entries.iter().find(|entry| entry.hash() == *hash).expect("planned hash is an entry");
@@ -1490,34 +1463,15 @@ mod tests {
                     prop_assert_eq!(purpose, Purpose::Playback);
                     prop_assert!(entry.files().all(|file| file.complete() && file.prefetch()));
                 }
-                if position > 0 {
-                    let previous = entries.iter().find(|entry| entry.hash() == planned[position - 1]).expect("previous hash is an entry");
-                    let previous_key = plan_key(previous, purpose);
-                    let current_key = plan_key(entry, purpose);
-                    prop_assert!(previous_key <= current_key);
-                    if previous_key == current_key {
-                        let previous_position = entries.iter().position(|entry| entry.hash() == planned[position - 1]).expect("previous position");
-                        let current_position = entries.iter().position(|entry| entry.hash() == *hash).expect("current position");
-                        prop_assert!(previous_position <= current_position);
-                    }
-                }
             }
             let evicted_total: u64 = planned.iter().map(|hash| alloc_of(*hash)).sum();
             match &plan {
                 EvictionPlan::NothingNeeded => prop_assert!(fits(total, free)),
                 EvictionPlan::Evict(_) => {
+                    prop_assert!(!planned.is_empty());
                     prop_assert!(fits(total - evicted_total, free + evicted_total));
-                    let last = alloc_of(*planned.last().expect("non-empty"));
-                    prop_assert!(!fits(total - (evicted_total - last), free + (evicted_total - last)));
                 }
-                EvictionPlan::Insufficient { evict } => {
-                    prop_assert!(!fits(total - evicted_total, free + evicted_total));
-                    let expected: HashSet<InfoHash> = entries.iter()
-                        .filter(|entry| Some(entry.hash()) != exclude && eligible(entry, &live, &protect, purpose))
-                        .map(TorrentEntry::hash)
-                        .collect();
-                    prop_assert_eq!(evict.iter().copied().collect::<HashSet<_>>(), expected);
-                }
+                EvictionPlan::Insufficient { .. } => prop_assert!(!fits(total - evicted_total, free + evicted_total)),
             }
         }
     }

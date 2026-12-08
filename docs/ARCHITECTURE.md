@@ -450,7 +450,6 @@ impl TorrentEntry {
     pub fn without_file(self, idx: FileIdx) -> Option<Self>; // None if it was the last file
     pub fn complete(&self) -> bool;                          // all files Complete
     pub fn allocated(&self) -> ByteSize;                     // Σ len (Node "allocated")
-    pub fn last_access(&self) -> Timestamp;                  // max over files
 }
 ```
 
@@ -475,23 +474,26 @@ backend reads and is the only input to the 60 s eviction grace;
 `direct_access` records direct file views, and the idle-park test uses
 `max(live_access, direct_access)` (Node parity).
 
+`live_access` has a key for **every** torrent the shell considers live in the
+engine: it is set when the torrent becomes live, updated on select and on
+reader release, and removed when the torrent is parked or removed. A torrent
+absent from it has no eviction grace and is never parked or failed.
+
 **Decisions.**
 
 ```rust
 pub struct NonEmpty<T>(Vec<T>);
-impl<T> NonEmpty<T> { pub fn new(items: Vec<T>) -> Option<Self>; pub fn iter(&self) -> impl Iterator<Item = &T>; pub fn into_vec(self) -> Vec<T>; pub fn len(&self) -> usize; }
+impl<T> NonEmpty<T> { pub fn new(items: Vec<T>) -> Option<Self>; pub fn iter(&self) -> impl Iterator<Item = &T>; pub fn into_vec(self) -> Vec<T>; }
 
 pub enum EvictionPlan { NothingNeeded, Evict(NonEmpty<InfoHash>), Insufficient { evict: Vec<InfoHash> } }
 pub fn plan_eviction(entries: &[TorrentEntry], live: &Live, protect: &Protected, usage: DiskUsage,
                      limits: &CacheLimits, need: ByteSize, exclude: Option<InfoHash>,
                      purpose: Purpose, now: Timestamp) -> EvictionPlan;
 
-pub enum Candidate { New(ByteLen), Tracked { done: bool } } // done = Complete or the backend reports the file done
-pub enum Admission { Admit { evict: Vec<InfoHash> },
-                     AdmitAfterDroppingPrefetch { drop: NonEmpty<FileKey>, evict: Vec<InfoHash> },
-                     Refuse { error: AdmissionError, evict: Vec<InfoHash>, drop: Vec<FileKey> } } // 507
-pub fn admit(entries, live, protect, usage, limits, key: FileKey, candidate: Candidate,
-             intent: &Intent, now) -> Admission;
+pub enum AdmissionStep { Evict(InfoHash), DropFile(FileKey) }
+pub struct Admission { pub steps: Vec<AdmissionStep>, pub outcome: Result<(), AdmissionError> } // 507 / noDisk
+pub fn admit(entries, live, protect, usage, limits, key: FileKey, len: ByteLen,
+             backend_done: bool, intent: &Intent, now) -> Admission;
 
 pub enum Action {
     MarkComplete(FileKey), Fail(FileKey, FileFailure),
@@ -504,12 +506,20 @@ pub enum Action {
 }
 pub fn maintain(entries, live, backend: &[BackendFileStatus], protect, usage, limits,
                 idle_release: Duration, now) -> Vec<Action>;
-pub fn on_startup(entries, cursor: Option<&PlaybackCursor>, prefetch_enabled: bool) -> Vec<Action>;
+pub fn on_startup(entries, cursor: Option<&PlaybackCursor>) -> Vec<Action>;
 ```
 
+`admit` decides from the snapshot whether the file is already tracked (an
+entry with `key` exists) or new. `steps` are in execution order: attempt-1
+evictions, then prefetch drops, then attempt-2 evictions. The shell executes
+them even when `outcome` is an error, because Node has already performed them
+before throwing. `backend_done` is the backend's done flag for a tracked file
+(Complete counts as done), so a tracked file needs no `noDisk` refusal when it
+is done.
+
 **Eviction order.** It follows Node: per complete file, a stable sort, and the
-first hash wins. This is a private helper inside `cache.rs`;
-`TorrentEntry::last_access()` is not the ordering key.
+first hash wins. This is a private helper inside `cache.rs`; a torrent's
+position is its earliest complete file, not its last access.
 
 The exact rules (eligibility, ordering, the 60 s grace, speculative
 reclamation, the stopping condition, the order of maintenance steps) are in
