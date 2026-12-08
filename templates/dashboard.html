@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>{{ title }}</title>
+<link rel="icon" href="{{ addon_base }}/assets/logo.png">
+<link rel="stylesheet" href="{{ addon_base }}/assets/style.css">
+</head>
+<body>
+<header><h1>{{ title }}</h1></header>
+{% if let Some(message) = error %}<p role="alert">{{ message }}</p>{% endif %}
+<p>{{ description }}</p>
+<p><a class="button" href="{{ install_url }}">Install in Stremio</a> · <a href="{{ addon_base }}/guide">Installation guide</a></p>
+<label for="addon">Addon address</label><input id="addon" readonly value="{{ addon_url }}">
+<p class="muted">{{ cache_usage }}</p>
+<p class="muted">Controls apply to the whole torrent. Pause keeps downloaded files; the trash button removes all cached files, including partial downloads.</p>
+<table>
+<tr><th>File</th><th>Status</th><th>Progress</th><th>Actions</th></tr>
+{% for row in rows %}
+<tr><td>{{ row.filename }}</td><td>{{ row.status }}</td><td>{{ row.progress }}</td><td><div class="torrent-actions">{% for action in row.actions.iter() %}<form method="post" action="{{ addon_base }}/torrents/{{ row.info_hash }}/{{ action.action }}"><button class="icon-action {{ action.action }}" type="submit" title="{{ action.label }}" aria-label="{{ action.label }}: {{ row.filename }}"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="{{ action.stroke_width }}" stroke-linejoin="round"><path d="{{ action.path }}"/></svg></button></form>{% endfor %}</div></td></tr>
+{% endfor %}
+</table>
+{% if rows.is_empty() %}<p class="muted">No downloads started yet.</p>{% endif %}
+<h2>Detected addons</h2>
+<ul>{% for source in sources %}<li>{{ source }}</li>{% endfor %}</ul>
+<footer><a href="https://github.com/origami-ltd/stremio-local-debrid">Origami · Stremio Local Debrid</a> · <a href="https://github.com/origami-ltd/stremio-local-debrid/blob/main/LICENSE.md">MIT-PoU</a> · <a href="https://github.com/origami-ltd/stremio-local-debrid/issues">GitHub</a></footer>
+</body>
+</html>
