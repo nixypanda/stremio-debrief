@@ -6,12 +6,11 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use tokio::sync::{Mutex, Notify};
 
 use crate::addons::Addons;
-use crate::backend::{BackendError, DownloadBackend, Locator};
+use crate::backend::{BackendError, DownloadBackend};
 use crate::config::Config;
-use crate::core::cache::TorrentEntry;
-use crate::core::prefetch::PrefetchState;
-use crate::core::stremio::{ContentRef, Offer, PlayDescriptor, StremioType};
-use crate::core::torrent::{ByteRange, ChosenFile, FileIdx, InfoHash};
+use crate::core::prefetch::Prefetch;
+use crate::core::stremio::{ContentRef, Offer, PlayDescriptor, PlayKey, SourceId, StremioType};
+use crate::core::torrent::InfoHash;
 use crate::store::Store;
 
 pub struct Debrief<B: DownloadBackend> {
@@ -26,13 +25,23 @@ pub struct Debrief<B: DownloadBackend> {
 struct LiveState {
     readers: HashMap<InfoHash, u32>,
     pending: HashMap<InfoHash, u32>,
+    live_access: HashMap<InfoHash, crate::core::Timestamp>,
+    direct_access: HashMap<InfoHash, crate::core::Timestamp>,
     ensures: HashMap<InfoHash, Arc<Notify>>,
     evictions: HashMap<InfoHash, Arc<Notify>>,
     prefetch_generation: u64,
-    prefetch: Option<PrefetchState>,
+    prefetch: Option<Prefetch>,
 }
 
 impl<B: DownloadBackend> Debrief<B> {
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn play_key(&self) -> &PlayKey {
+        self.config.play_key()
+    }
+
     pub async fn start(
         config: Config,
         store: Store,
@@ -84,16 +93,6 @@ pub struct PlayResponse {
 
 pub enum PlayBody {
     Empty,
-    Local {
-        path: PathBuf,
-        start: u64,
-        end: u64,
-    },
-    Backend {
-        locator: Locator,
-        chosen: ChosenFile,
-        range: ByteRange,
-    },
 }
 
 pub struct DownloadItem {
@@ -121,7 +120,7 @@ pub enum DownloadStatus {
 }
 
 pub struct SourceInfo {
-    pub id: String,
+    pub id: Option<SourceId>,
     pub name: String,
     pub types: Vec<StremioType>,
 }
@@ -164,6 +163,12 @@ pub enum ServiceError {
 
 impl From<BackendError> for ServiceError {
     fn from(value: BackendError) -> Self {
-        Self::Backend(value.to_string())
+        match value {
+            BackendError::Unavailable(message) => Self::Backend(message),
+            BackendError::NotFound => Self::NotFound,
+            BackendError::UnsafePath => Self::UnsafePath,
+            BackendError::Stopped => Self::Stopped,
+            BackendError::ForeignTorrent => Self::ForeignTorrent,
+        }
     }
 }

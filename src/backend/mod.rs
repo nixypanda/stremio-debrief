@@ -37,6 +37,7 @@ pub enum Metadata {
 pub struct BackendFileStatus {
     pub key: FileKey,
     pub done: bool,
+    pub selected: bool,
     pub downloaded: u64,
 }
 
@@ -104,6 +105,72 @@ pub enum TorrentSource {
 
 pub enum AnyBackend {
     QBittorrent(QbitBackend),
+}
+
+impl DownloadBackend for AnyBackend {
+    fn capabilities(&self) -> Capabilities {
+        match self {
+            Self::QBittorrent(backend) => backend.capabilities(),
+        }
+    }
+
+    async fn ensure(&self, t: &TorrentRef, src: TorrentSource) -> Result<BackendRef, BackendError> {
+        match self {
+            Self::QBittorrent(backend) => backend.ensure(t, src).await,
+        }
+    }
+
+    async fn metadata(&self, r: &BackendRef) -> Result<Metadata, BackendError> {
+        match self {
+            Self::QBittorrent(backend) => backend.metadata(r).await,
+        }
+    }
+
+    async fn export(&self, r: &BackendRef) -> Result<Vec<u8>, BackendError> {
+        match self {
+            Self::QBittorrent(backend) => backend.export(r).await,
+        }
+    }
+
+    async fn select(&self, r: &BackendRef, files: &[FileIdx]) -> Result<(), BackendError> {
+        match self {
+            Self::QBittorrent(backend) => backend.select(r, files).await,
+        }
+    }
+
+    async fn availability(
+        &self,
+        r: &BackendRef,
+        f: &ChosenFile,
+    ) -> Result<Availability, BackendError> {
+        match self {
+            Self::QBittorrent(backend) => backend.availability(r, f).await,
+        }
+    }
+
+    async fn locate(&self, r: &BackendRef, f: &ChosenFile) -> Result<Locator, BackendError> {
+        match self {
+            Self::QBittorrent(backend) => backend.locate(r, f).await,
+        }
+    }
+
+    async fn status(&self) -> Result<Vec<BackendTorrentStatus>, BackendError> {
+        match self {
+            Self::QBittorrent(backend) => backend.status().await,
+        }
+    }
+
+    async fn stop(&self, r: &BackendRef) -> Result<(), BackendError> {
+        match self {
+            Self::QBittorrent(backend) => backend.stop(r).await,
+        }
+    }
+
+    async fn remove(&self, r: &BackendRef, delete_data: bool) -> Result<(), BackendError> {
+        match self {
+            Self::QBittorrent(backend) => backend.remove(r, delete_data).await,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

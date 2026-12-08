@@ -12,15 +12,23 @@
         "aarch64-linux"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      aws-lc-system =
+        pkgs:
+        pkgs.runCommand "aws-lc-system" { } ''
+          mkdir -p $out/include $out/share/rust
+          ln -s ${pkgs.aws-lc.dev}/include/aws-lc/openssl $out/include/openssl
+          ln -s ${pkgs.aws-lc}/lib $out/lib
+          ln -s ${pkgs.aws-lc.dev}/share/rust/aws_lc_bindings.rs $out/share/rust/
+        '';
     in
     {
+      formatter = forAllSystems (pkgs: pkgs.nixfmt);
+
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
             cargo
             clippy
-            cmake
-            llvmPackages.libclang
             nixfmt
             nodejs_24
             pkg-config
@@ -28,12 +36,20 @@
             rust-analyzer
             rustc
             rustfmt
+          ];
+          buildInputs = with pkgs; [
+            aws-lc
             sqlite
           ];
-          buildInputs = with pkgs; [ sqlite ];
-          LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+          AWS_LC_SYS_SYSTEM_DIR = "${aws-lc-system pkgs}";
           shellHook = ''
-            export STREMIO_LOCAL_DEBRID_SRC="$(cd .. && pwd)/stremio-local-debrid"
+            if [ -z "''${STREMIO_LOCAL_DEBRID_SRC:-}" ]; then
+              dir="$PWD"
+              while [ "$dir" != "/" ] && [ ! -e "$dir/flake.nix" ]; do
+                dir="$(dirname "$dir")"
+              done
+              export STREMIO_LOCAL_DEBRID_SRC="$dir/../stremio-local-debrid"
+            fi
           '';
         };
       });
@@ -45,15 +61,13 @@
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = with pkgs; [
-            cmake
-            llvmPackages.libclang
             pkg-config
           ];
           buildInputs = with pkgs; [
             aws-lc
             sqlite
           ];
-          LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+          AWS_LC_SYS_SYSTEM_DIR = "${aws-lc-system pkgs}";
           meta.mainProgram = "stremio-debrief";
         };
       });

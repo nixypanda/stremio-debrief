@@ -14,6 +14,23 @@ pub struct QbitBackend {
     category: String,
 }
 
+impl QbitBackend {
+    pub fn new(
+        url: Url,
+        username: Option<String>,
+        password: String,
+        category: Option<String>,
+    ) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base_url: url,
+            username,
+            password,
+            category: category.unwrap_or_else(|| String::from("stremio-debrief")),
+        }
+    }
+}
+
 impl DownloadBackend for QbitBackend {
     fn capabilities(&self) -> Capabilities {
         todo!()

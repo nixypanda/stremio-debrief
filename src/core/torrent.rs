@@ -1,6 +1,6 @@
 use std::fmt;
 use std::num::NonZeroU64;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,16 @@ pub struct InvalidInfoHash;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileIdx(u32);
 
+impl FileIdx {
+    pub fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileKey {
     pub hash: InfoHash,
@@ -60,8 +70,28 @@ pub struct FileKey {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Tracker(Url);
 
+impl Tracker {
+    pub fn parse(raw: &str) -> Option<Self> {
+        todo!()
+    }
+
+    pub fn url(&self) -> &Url {
+        todo!()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WebSeed(Url);
+
+impl WebSeed {
+    pub fn parse(raw: &str) -> Option<Self> {
+        todo!()
+    }
+
+    pub fn url(&self) -> &Url {
+        todo!()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileChoice {
@@ -88,8 +118,44 @@ impl TorrentRef {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RelPath(PathBuf);
 
+impl RelPath {
+    pub fn parse(raw: &str) -> Result<Self, RelPathError> {
+        todo!()
+    }
+
+    pub fn from_components<I, S>(components: I) -> Result<Self, RelPathError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        todo!()
+    }
+
+    pub fn as_path(&self) -> &Path {
+        todo!()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RelPathError {
+    #[error("empty path")]
+    Empty,
+    #[error("unsafe path")]
+    Unsafe,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ByteLen(NonZeroU64);
+
+impl ByteLen {
+    pub fn new(value: u64) -> Option<Self> {
+        NonZeroU64::new(value).map(Self)
+    }
+
+    pub fn get(self) -> u64 {
+        self.0.get()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TorrentLayout {
@@ -139,10 +205,30 @@ pub struct ChosenFile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MediaType(&'static str);
 
+impl MediaType {
+    pub fn from_path(path: &Path) -> Self {
+        todo!()
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        todo!()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ByteRange {
     start: u64,
     end: u64,
+}
+
+impl ByteRange {
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+
+    pub fn end(&self) -> u64 {
+        self.end
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,6 +312,10 @@ pub enum LayoutError {
     InvalidPieceLength,
     #[error("empty torrent")]
     Empty,
+    #[error("torrent layout too large")]
+    TooLarge,
+    #[error("unsafe path")]
+    UnsafePath,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -254,6 +344,10 @@ pub enum TorrentFileError {
     MissingInfo,
     #[error("invalid torrent layout")]
     InvalidLayout,
+    #[error("invalid name")]
+    InvalidName,
+    #[error("invalid tracker list")]
+    InvalidTrackerList,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -262,8 +356,6 @@ pub enum MagnetError {
     MissingInfoHash,
     #[error("invalid info hash")]
     InvalidInfoHash,
-    #[error("invalid tracker")]
-    InvalidTracker,
-    #[error("invalid web seed")]
-    InvalidWebSeed,
+    #[error("invalid percent encoding")]
+    InvalidPercentEncoding,
 }

@@ -95,6 +95,9 @@ prefetch + reuse existing qBittorrent", hence this project.
     (HTTP 502, `foreignTorrent`), never starts, stops, modifies or deletes it,
     and prefetch moves on to the next candidate. This is an intentional
     difference from Node (PARITY D7).
+16. **Bencode:** no bencode crate. `core/torrent.rs` contains a small lenient
+    reader that accepts unsorted dictionary keys and exposes the raw `info`
+    byte span; the info hash is SHA-1 of those bytes, never a re-encoding.
 
 ## Former proposals (approved by the user)
 

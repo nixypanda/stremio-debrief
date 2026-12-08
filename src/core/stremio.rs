@@ -6,10 +6,28 @@ use url::Url;
 use crate::core::cache::Origin;
 use crate::core::torrent::{ByteLen, FileChoice, FileIdx, InfoHash, TorrentRef, Tracker, WebSeed};
 
+pub const CACHE_NAME: &str = "Local Cache";
+pub const CACHED_LABEL: &str = "Cached";
+pub const CACHED_MARK: &str = "✓";
+pub const DOWNLOAD_MARK: &str = "↓";
+pub const CACHE_BINGE_PREFIX: &str = "cache-local-";
+
+pub fn encode_uri_component(raw: &str) -> String {
+    todo!()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct StremioType(String);
 
 impl StremioType {
+    pub fn parse(raw: &str) -> Option<Self> {
+        todo!()
+    }
+
+    pub fn as_str(&self) -> &str {
+        todo!()
+    }
+
     pub fn is_episodic(&self) -> bool {
         todo!()
     }
@@ -17,6 +35,16 @@ impl StremioType {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ImdbId(String);
+
+impl ImdbId {
+    pub fn parse(raw: &str) -> Option<Self> {
+        todo!()
+    }
+
+    pub fn as_str(&self) -> &str {
+        todo!()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Episode {
@@ -55,8 +83,28 @@ pub struct ContentRef {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SourceId(String);
 
+impl SourceId {
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ManifestUrl(Url);
+
+impl ManifestUrl {
+    pub fn parse(raw: &str) -> Result<Self, AddonUrlError> {
+        todo!()
+    }
+
+    pub fn as_url(&self) -> &Url {
+        todo!()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AddonFlavor {
@@ -84,6 +132,7 @@ pub struct AddonManifest {
     pub stream: Vec<ResourceScope>,
     pub meta: Vec<ResourceScope>,
     pub types: Vec<StremioType>,
+    pub id_prefixes: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,6 +216,7 @@ pub struct Offer {
     pub title: String,
     pub description: String,
     pub hints: OfferHints,
+    pub subtitles: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -200,8 +250,24 @@ pub struct PlayDescriptor {
     pub origin: Origin,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct PlayKey([u8; 32]);
+#[derive(Clone)]
+pub struct PlayKey(Box<[u8]>);
+
+impl PlayKey {
+    pub fn new(bytes: impl Into<Box<[u8]>>) -> Self {
+        Self(bytes.into())
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for PlayKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PlayKey(..)")
+    }
+}
 
 impl PlayDescriptor {
     pub fn encode(&self, key: &PlayKey) -> String {

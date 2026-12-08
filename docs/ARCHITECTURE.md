@@ -44,13 +44,21 @@ backend contract in [QBITTORRENT.md](QBITTORRENT.md).
 
 ### Enforced rules
 
-- `src/core/**` must not import `tokio`, `reqwest`, `sqlx`, `sea_query`,
-  `axum`, `std::fs`, `std::time::SystemTime`/`Instant::now`, or `std::env`.
-  `scripts/check-core.sh` greps for this and CI runs it.
+- `src/core/**` passes the allowlist in `scripts/check-core.sh`. The check runs
+  on whitespace-stripped source and rejects `tokio`, `reqwest`, `sqlx`,
+  `sea_query`, `axum` and `rustix` in any spelling (including aliases such as
+  `use tokio as t`), `std as` aliases, grouped `std::{...}` imports, and every
+  std module except `collections`, `fmt`, `num`, `ops`, `path`, `str`, `sync`,
+  `cmp`, `convert`, `error`, `hash`, `iter`, `borrow` and `time::Duration`.
+  `std::time::Instant`, `std::time::SystemTime`, `std::net`, and the IO methods
+  of `std::path::Path` (`canonicalize`, `metadata`, `exists`, `read_dir`,
+  `read_link`, `symlink_metadata`, `try_exists`, `is_file`, `is_dir`) are
+  rejected too. The core never reads a clock and never touches the filesystem.
 - No `unwrap()`/`expect()` outside tests and `main.rs` startup. Where an
   invariant proven by construction makes it unreachable, use `expect("<reason>")`.
   The message is the explanation, so it costs no comment.
-- `scripts/check.sh` counts comments (a simple grep) and fails above 10.
+- `scripts/check.sh` counts comments with a fail-closed grep (over-counting is
+  acceptable, under-counting is not) and fails above 10.
 - Constructors of invariant-carrying types are the only way to build them:
   private fields, no `pub` tuple fields, and `serde` via `#[serde(try_from = ...)]`.
 - No `async-trait` crate. Traits that need async use
@@ -98,7 +106,7 @@ Expected size: about 2.5–3.5k lines of Rust excluding tests.
 | Crate | Use | Notes |
 |---|---|---|
 | `tokio` (rt-multi-thread, macros, fs, time, sync, signal) | runtime | shell only |
-| `axum`, `tower-http` (cors, trace) | HTTP server | shell only |
+| `axum`, `tower-http` 0.6 (cors, trace) | HTTP server | shell only |
 | `reqwest` (rustls, json, multipart, cookies, stream) | addons and qBittorrent | shell only |
 | `sqlx` 0.9.x (`runtime-tokio`, `sqlite-unbundled`, `migrate`, `macros`) | SQLite executor and migrations | `default-features = false` |
 | `sea-query` 1.x (`backend-sqlite`, `derive`, `thread-safe`) | query building | `default-features = false` |
@@ -109,10 +117,19 @@ Expected size: about 2.5–3.5k lines of Rust excluding tests.
 | `tracing`, `tracing-subscriber` | logging | |
 | `askama` | dashboard templates | |
 | `hmac`, `sha2`, `sha1`, `subtle`, `base64`, `data-encoding` | play-link signing, info hashes, base32 | pure, core OK |
-| a bencode crate (e.g. `bendy` or `serde_bencode`) | parse `.torrent`; info hash = SHA-1 of the raw `info` bytes | pick one that exposes the raw `info` slice; core OK |
 | `rustix` (fs) | `statvfs` for free space | shell only |
 | `clap` (derive) | CLI | `main.rs` only |
 | dev: `tempfile`, `proptest` | tests | |
+
+There is **no bencode crate**. `core/torrent.rs` contains a small lenient
+bencode reader that accepts unsorted dictionary keys and exposes the raw
+`info` byte span (the info hash is SHA-1 of those bytes, never a re-encoding).
+See CONTEXT decision 16.
+
+The flake links the nixpkgs `aws-lc` as a system library for `aws-lc-sys`
+(both the devShell and the package), so the bundled AWS-LC C sources are not
+compiled.
+
 
 Do not add a crate outside this table without recording why in the PR
 description and in `docs/CONTEXT.md`.
@@ -146,10 +163,13 @@ pub struct InfoHash([u8; 20]);
 // serde: try_from String / into String.
 
 pub struct FileIdx(u32);
+impl FileIdx { pub fn new(v: u32) -> Self; pub fn get(self) -> u32; }
 pub struct FileKey { pub hash: InfoHash, pub idx: FileIdx }
 
 pub struct Tracker(Url);            // scheme ∈ {http, https, udp, ws, wss}
 pub struct WebSeed(Url);            // http/https
+impl Tracker { pub fn parse(raw: &str) -> Option<Self>; pub fn url(&self) -> &Url; }
+impl WebSeed { pub fn parse(raw: &str) -> Option<Self>; pub fn url(&self) -> &Url; }
 
 pub enum FileChoice { Exact(FileIdx), LargestVideo }
 
@@ -166,9 +186,16 @@ pub struct TorrentRef {
 impl TorrentRef { pub fn merge_peers(&mut self, other: &TorrentRef); } // union of trackers and web seeds, private OR private
 
 /// Relative path inside a torrent: non-empty components, no `..`, no root, no NUL.
-pub struct RelPath(PathBuf);        // parse-only constructor → an "unsafe path" can't be represented
+pub struct RelPath(PathBuf);
+impl RelPath {
+    pub fn parse(raw: &str) -> Result<Self, RelPathError>;          // '/'-separated
+    pub fn from_components<I, S>(components: I) -> Result<Self, RelPathError>
+    where I: IntoIterator<Item = S>, S: AsRef<str>;
+    pub fn as_path(&self) -> &Path;
+}
 
 pub struct ByteLen(NonZeroU64);     // length of a playable file (0-byte files are rejected at parse time)
+impl ByteLen { pub fn new(v: u64) -> Option<Self>; pub fn get(self) -> u64; }
 
 pub struct TorrentLayout {          // from backend metadata or a parsed .torrent
     piece_len: NonZeroU64,
@@ -185,9 +212,11 @@ impl TorrentLayout {
 pub struct ChosenFile { pub idx: FileIdx, pub path: RelPath, pub len: ByteLen, pub media: MediaType, pub pieces: FilePieces }
 
 pub struct MediaType(&'static str); // the one extension table (PARITY §3.4): mkv, mp4, m4v, avi, webm, mov, ts, m2ts, vtt, jpg, jpeg, png, mp3, zip (+ octet-stream)
+impl MediaType { pub fn from_path(path: &Path) -> Self; pub fn as_str(&self) -> &'static str; }
 
 /// A satisfiable range of a specific file. Only constructible by `parse`.
 pub struct ByteRange { start: u64, end: u64 }   // inclusive, start ≤ end < len
+impl ByteRange { pub fn start(&self) -> u64; pub fn end(&self) -> u64; }
 pub enum RangeRequest { Whole(ByteRange), Partial(ByteRange) }  // → 200 vs 206
 impl RangeRequest { pub fn parse(header: Option<&str>, len: ByteLen) -> Result<Self, Unsatisfiable>; }
 
@@ -195,9 +224,9 @@ impl RangeRequest { pub fn parse(header: Option<&str>, len: ByteLen) -> Result<S
 pub struct FilePieces { piece_len: NonZeroU64, offset: u64, len: ByteLen }
 impl FilePieces { pub fn pieces_for(&self, r: ByteRange) -> RangeInclusive<u32>; }
 
-pub struct PieceMap { geometry: FilePieces, have: BitVec /* whole torrent */ }
+pub struct PieceMap { geometry: FilePieces, have: Vec<bool> /* whole torrent */ }
 impl PieceMap {
-    pub fn new(geometry: FilePieces, have: BitVec) -> Result<Self, PieceMapError>; // length must cover the file's pieces
+    pub fn new(geometry: FilePieces, have: Vec<bool>) -> Result<Self, PieceMapError>; // length must cover the file's pieces
     pub fn readable_from(&self, start: u64, end: u64) -> u64; // contiguous bytes available from `start` (0 = must wait)
 }
 pub enum Availability { Complete, Pieces(PieceMap), Opaque { done: bool } }
@@ -206,7 +235,44 @@ pub struct MetaInfo { pub hash: InfoHash, pub layout: TorrentLayout, pub tracker
                       pub web_seeds: Vec<WebSeed>, pub private: bool, pub name: String }
 pub fn parse_torrent_file(bytes: &[u8]) -> Result<MetaInfo, TorrentFileError>;  // ≤ 16 MiB enforced by the shell
 pub fn parse_magnet(uri: &str) -> Result<TorrentRefParts, MagnetError>;        // xt=urn:btih, tr=, ws=
+
+pub enum RelPathError { Empty, Unsafe }
+pub enum LayoutError { InvalidPieceLength, Empty, TooLarge, UnsafePath }
+pub enum ChooseError { NoVideo, UnknownFile }
 ```
+
+**Info hash.** It is SHA-1 of the **raw `info` bytes as they appear in the
+file**, taken from the lenient bencode reader's span. Never decode and
+re-encode the dictionary.
+
+**Paths.** `RelPath` is the only representation of a path inside a torrent.
+`parse` splits on `/`; `from_components` takes already-split components. Both
+drop empty and `.` components, reject any `..` or NUL, and reject a result with
+no components, so an "unsafe path" cannot be represented. Duplicate paths are
+allowed (two file indices may share one). `PathBuf` IO methods are not
+available in the core (check-core rejects them).
+
+**Media and samples.** `MediaType` is the single extension table. A video is a
+file whose extension is in the table and whose name does not match
+`\bsample\b` with ASCII word boundaries (JS semantics). `choose` returns
+`ChooseError::NoVideo` for no video and for an explicitly requested
+zero-length file, `UnknownFile` for an index that is not in the layout.
+`TorrentLayout::new` computes cumulative offsets; an overflow is
+`LayoutError::TooLarge`, an invalid path `UnsafePath`, no files `Empty`.
+
+**`PieceMap`** stores `have` as `Vec<bool>` (one flag per whole-torrent piece),
+not a bit-vector crate.
+
+**Parsing `.torrent` files** uses the in-module lenient bencode reader: it
+accepts unsorted dictionary keys and exposes the raw `info` span. A
+non-list `announce-list` tier is `TorrentFileError::InvalidTrackerList`, an
+empty `name` is `InvalidName`, and invalid tracker or web-seed URLs are
+skipped. The 16 MiB cap is enforced by the shell.
+
+**Magnet parsing** accepts only the case-sensitive prefixes `magnet:` and
+`stream-magnet:` (Node parity), reads `xt=urn:btih:...`, repeated `tr=` and
+`ws=`, skips invalid tracker/web-seed URLs, and fails on a malformed percent
+escape (`MagnetError::InvalidPercentEncoding`).
 
 Unit tests: hex and base32 round trips; `RangeRequest::parse` table (see
 PARITY §3.4); `pieces_for` at piece boundaries; `readable_from` with holes;
@@ -218,10 +284,21 @@ by `tests/it/support`.
 ### 4.3 `core/stremio.rs` — Stremio-facing concepts
 
 ```rust
+pub const CACHE_NAME: &str = "Local Cache";
+pub const CACHED_LABEL: &str = "Cached";
+pub const CACHED_MARK: &str = "✓";
+pub const DOWNLOAD_MARK: &str = "↓";
+pub const CACHE_BINGE_PREFIX: &str = "cache-local-";
+
 pub struct StremioType(String);                  // non-empty, [a-z]+ ; "movie", "series", "anime", …
-impl StremioType { pub fn is_episodic(&self) -> bool; } // series | anime
+impl StremioType {
+    pub fn parse(raw: &str) -> Option<Self>;
+    pub fn as_str(&self) -> &str;
+    pub fn is_episodic(&self) -> bool;            // series | anime
+}
 
 pub struct ImdbId(String);                       // ^tt\d+$
+impl ImdbId { pub fn parse(raw: &str) -> Option<Self>; pub fn as_str(&self) -> &str; }
 pub struct Episode { pub series: ImdbId, pub season: u32, pub number: u32 }
 pub enum ContentId { Movie(ImdbId), Episode(Episode), Other(String) }
 // FromStr: "tt123" → Movie, "tt123:1:4" → Episode, anything else → Other (prefetch disabled).
@@ -229,9 +306,11 @@ pub enum ContentId { Movie(ImdbId), Episode(Episode), Other(String) }
 
 pub struct ContentRef { pub kind: StremioType, pub id: ContentId }
 
-pub struct SourceId(String);                     // the source manifest's `id`, or its display name if there is no id (Node parity)
+pub struct SourceId(String);
+impl SourceId { pub fn new(raw: impl Into<String>) -> Self; pub fn as_str(&self) -> &str; }
 
 pub struct ManifestUrl(Url);                     // http(s), path ends with /manifest.json
+impl ManifestUrl { pub fn parse(raw: &str) -> Result<Self, AddonUrlError>; pub fn as_url(&self) -> &Url; }
 pub enum AddonFlavor { Torrentio { stripped: Vec<String> }, Generic }
 pub struct StreamAddonUrl {
     pub url: ManifestUrl,
@@ -244,26 +323,42 @@ impl StreamAddonUrl {
     pub fn parse(raw: &str) -> Result<Self, AddonUrlError>;
 }
 
-pub struct AddonManifest { pub id: Option<String>, pub name: String, pub stream: Vec<ResourceScope>, pub meta: Vec<ResourceScope>, pub types: Vec<StremioType> }
+pub struct AddonManifest { pub id: Option<String>, pub name: String, pub stream: Vec<ResourceScope>, pub meta: Vec<ResourceScope>, pub types: Vec<StremioType>, pub id_prefixes: Option<Vec<String>> }
 pub struct ResourceScope { pub types: Option<Vec<StremioType>>, pub id_prefixes: Option<Vec<String>> }
 impl AddonManifest { pub fn serves_streams(&self, c: &ContentRef) -> bool; pub fn serves_meta(&self, kind: &StremioType, id: &str) -> bool; }
 ```
+
+**Content ids.** A numeric segment must be canonical decimal (no leading zero,
+no overflow); otherwise the whole id is `ContentId::Other` (PARITY
+S-CLASSIFY). `Other` disables prefetch but still round-trips through
+`Display`.
 
 **Manifests are never fetched.** A configured source uses its inline
 `manifest` object, or the default
 `{ name: <entry name or "Torrent">, stream: [ResourceScope { types:
 ["movie","series","anime","other"], id_prefixes: None }], meta: [], types:
 ["movie","series","anime","other"] }` (no `id`, no `idPrefixes`) when none was
-given. `serves_streams`/`serves_meta`, `sources.json` and the `/manifest.json`
-type union all read this manifest. A source serves `meta` only if its manifest
-declares a `meta` resource. `SourceId = manifest.id || the source's display
-name` (PARITY §2.1). At config parse,
-sources are de-duplicated by URL; an entry is dropped if its manifest id is
-`local.stremio.cache` or its URL points back at this server (same port, path
+given. In a manifest, **string-form resources** (`"stream"`, `"meta"`) inherit
+the manifest's top-level `types` and `idPrefixes` (Node `addons.mjs`);
+object-form resources keep their own. `serves_streams`/`serves_meta`,
+`sources.json` and the `/manifest.json` type union all read this manifest. A
+source serves `meta` only if its manifest declares a `meta` resource.
+`SourceId = manifest.id || the source's display name` (PARITY §2.1). At config
+parse, sources are de-duplicated by URL; an entry is dropped if its manifest id
+is `local.stremio.cache` or its URL points back at this server (same port, path
 under `/<token>/`), and only URLs ending in `/manifest.json` are accepted. The
 `metadataSource` is the synthetic manifest
 `{ name: "Metadata", meta: [ResourceScope { types: ["series","anime"],
 id_prefixes: None }], types: ["series","anime"] }`, considered first for meta.
+
+**Torrentio URLs.** The flavor applies only when the host is exactly
+`torrentio.strem.fun`. The `|`-separated config segment is percent-decoded
+first (`%7C` is a separator), then every `key=value` option whose key
+(case-insensitive) is one of the debrid keys from CONTEXT decision 6
+(`realdebrid`, `alldebrid`, `premiumize`, `debridlink`, `easydebrid`,
+`offcloud`, `putio`, `torbox`, `debridoptions`) is removed. `stripped` records
+**key names only**, never values (they are credentials). If nothing is left,
+the segment is removed. Other hosts are `Generic` and untouched.
 
 ```rust
 /// What a raw addon stream points at. Produced by `classify` (pure).
@@ -282,19 +377,27 @@ pub struct StreamCandidate {
 }
 
 pub enum Freshness { Cached, Downloadable }
-pub struct Offer { pub link: PlayDescriptor, pub freshness: Freshness, pub title: String, pub description: String, pub hints: OfferHints }
+pub struct Offer { pub link: PlayDescriptor, pub freshness: Freshness, pub title: String, pub description: String, pub hints: OfferHints, pub subtitles: Option<serde_json::Value> }
 
 /// Exact port of the Node ordering and merge rules (PARITY §3.2).
 pub fn present(content: &ContentRef, cached: &[CachedFileView], per_source: Vec<(SourceId, Vec<StreamCandidate>)>) -> Vec<Offer>;
 
 /// Signed play link, wire-compatible with the Node app (PARITY §2.3).
 pub struct PlayDescriptor { pub torrent: TorrentRef, pub origin: Origin }
-pub struct PlayKey(/* derived from Token */);
+pub struct PlayKey(Box<[u8]>);       // the raw token bytes; Debug never prints them
+impl PlayKey { pub fn new(bytes: impl Into<Box<[u8]>>) -> Self; }
 impl PlayDescriptor {
     pub fn encode(&self, key: &PlayKey) -> String;                    // "<b64url(json)>.<b64url(hmac)>"
     pub fn decode(s: &str, key: &PlayKey) -> Result<Self, LinkError>; // BadSignature → 403, BadTorrent → 400
 }
 ```
+
+`classify` drops non-string entries in `sources`/`webSeeds` and turns a
+`fileIdx` above `u32::MAX` into `Unsupported`. A missing or invalid `type`/`id`
+in a play link is `LinkError::BadTorrent`. Decoding accepts the standard
+alphabet and padding (lenient, like Node) and compares the signature as exact
+text in constant time. The URL filename helper uses the `encodeURIComponent`
+character set and is shared by play-link building and `Content-Disposition`.
 
 Unit tests: `ContentId` round trips; Torrentio stripping (each debrid key,
 `debridoptions`, keys mixed with preferences, a URL without config, non-Torrentio
@@ -310,6 +413,7 @@ persisted (Node parity: a job exists only after its file is selected).
 
 ```rust
 pub struct ByteSize(u64);
+impl ByteSize { pub fn new(bytes: u64) -> Self; pub fn get(self) -> u64; }
 pub struct Origin { pub content: ContentRef, pub source: SourceId }
 pub enum Intent { Playback, Prefetch { parent: Episode } }   // a prefetch always knows what it was for
 
@@ -332,7 +436,13 @@ pub struct TorrentEntry {
 }
 impl TorrentEntry {
     pub fn new(hash, peers, file: CachedFile) -> Self;
-    pub fn pause(self) -> Result<Self, (Self, Busy)>;       // the shell checks readers first and passes them in
+    pub fn restore(hash: InfoHash, peers: PeerHints, run: RunState, files: Vec<CachedFile>) -> Option<Self>; // store; None if empty or duplicate idx
+    pub fn hash(&self) -> InfoHash;
+    pub fn peers(&self) -> &PeerHints;
+    pub fn run(&self) -> RunState;
+    pub fn files(&self) -> impl Iterator<Item = &CachedFile>;
+    pub fn file(&self, idx: FileIdx) -> Option<&CachedFile>;
+    pub fn pause(self) -> Self;          // infallible: the shell checks readers under its lock before calling
     pub fn resume(self) -> Self;
     pub fn upsert_file(self, f: CachedFile) -> Self;
     pub fn without_file(self, idx: FileIdx) -> Option<Self>; // None if it was the last file
@@ -342,28 +452,44 @@ impl TorrentEntry {
 }
 ```
 
+There is no `Busy` state in the core: pausing while a stream is open is
+decided by the shell, which owns the reader counts and holds the mutation lock.
+
 **Live snapshot.** The shell builds this for every decision. It is never persisted.
 
 ```rust
 pub struct Live { pub readers: HashMap<InfoHash, u32>, pub pending: HashMap<InfoHash, u32>,
-                  pub live_access: HashMap<InfoHash, Timestamp>, pub evicting: HashSet<InfoHash> }
+                  pub live_access: HashMap<InfoHash, Timestamp>,
+                  pub direct_access: HashMap<InfoHash, Timestamp>,
+                  pub evicting: HashSet<InfoHash> }
 pub struct DiskUsage { pub free: ByteSize }               // statvfs bavail*bsize of cacheDir
-pub struct CacheLimits { max_cache: ByteSize, min_free: ByteSize } // parsed: max_cache > 0
+pub struct CacheLimits { max_cache: ByteSize, min_free: ByteSize }
+impl CacheLimits { pub fn new(max_cache: ByteSize, min_free: ByteSize) -> Result<Self, CacheLimitsError>; pub fn max_cache(&self) -> ByteSize; pub fn min_free(&self) -> ByteSize; } // max_cache > 0
 pub enum Purpose { Maintenance, Playback, Prefetch }
 ```
+
+`readers` counts backend and direct readers together. `live_access` records
+backend reads and is the only input to the 60 s eviction grace;
+`direct_access` records direct file views, and the idle-park test uses
+`max(live_access, direct_access)` (Node parity).
 
 **Decisions.**
 
 ```rust
+pub struct NonEmpty<T>(Vec<T>);
+impl<T> NonEmpty<T> { pub fn new(items: Vec<T>) -> Option<Self>; pub fn iter(&self) -> impl Iterator<Item = &T>; pub fn into_vec(self) -> Vec<T>; pub fn len(&self) -> usize; }
+
 pub enum EvictionPlan { NothingNeeded, Evict(NonEmpty<InfoHash>), Insufficient { evict: Vec<InfoHash> } }
 pub fn plan_eviction(entries: &[TorrentEntry], live: &Live, protect: &Protected, usage: DiskUsage,
                      limits: &CacheLimits, need: ByteSize, exclude: Option<InfoHash>,
                      purpose: Purpose, now: Timestamp) -> EvictionPlan;
 
+pub enum Candidate { New(ByteLen), Tracked { done: bool } } // done = Complete or the backend reports the file done
 pub enum Admission { Admit { evict: Vec<InfoHash> },
                      AdmitAfterDroppingPrefetch { drop: NonEmpty<FileKey>, evict: Vec<InfoHash> },
-                     Refuse(AdmissionError) }        // CacheFull (507) | NoDisk (507)
-pub fn admit(new_file: Option<ByteLen> /* None = already tracked */, ..., intent: &Intent, ...) -> Admission;
+                     Refuse { error: AdmissionError, evict: Vec<InfoHash>, drop: Vec<FileKey> } } // 507
+pub fn admit(entries, live, protect, usage, limits, key: FileKey, candidate: Candidate,
+             intent: &Intent, now) -> Admission;
 
 pub enum Action {
     MarkComplete(FileKey), Fail(FileKey, FileFailure),
@@ -379,18 +505,26 @@ pub fn maintain(entries, live, backend: &[BackendFileStatus], protect, usage, li
 pub fn on_startup(entries, cursor: Option<&PlaybackCursor>, prefetch_enabled: bool) -> Vec<Action>;
 ```
 
+**Eviction order.** It follows Node: per complete file, a stable sort, and the
+first hash wins. This is a private helper inside `cache.rs`;
+`TorrentEntry::last_access()` is not the ordering key.
+
 The exact rules (eligibility, ordering, the 60 s grace, speculative
 reclamation, the stopping condition, the order of maintenance steps) are in
 PARITY §4. Port them literally. They are the part most likely to be subtly
 wrong, so cover every rule with a case in a table-driven test (one table per
-function, not one test per rule). Use `proptest` to check the invariants: after an `Evict` plan, `allocated + need ≤ max` or the result was
-`Insufficient`, and the plan never contains a protected, paused, read or
-incomplete torrent.
+function, not one test per rule). Use `proptest` to check the invariants: after
+an `Evict` plan, `allocated + need ≤ max` or the result was `Insufficient`, and
+a plan never contains a paused, read, pending, evicting, excluded or incomplete
+torrent; it never contains a protected torrent when `purpose != Playback`; and
+it never contains a recently used live torrent unless `purpose == Playback` and
+the torrent is speculative.
 
 ### 4.5 `core/prefetch.rs` — next-episode prefetch
 
 ```rust
-pub struct Ahead(NonZeroU8);       // 1..=3; config 0 → prefetch disabled → Option<PrefetchConfig> = None
+pub struct Ahead(NonZeroU8);       // 1..=3; config 0 → prefetch disabled → Option<Prefetch> = None
+impl Ahead { pub fn new(value: u8) -> Option<Self>; pub fn get(self) -> u8; }
 pub struct PrefetchConfig { pub ahead: Ahead }
 
 pub struct PlaybackCursor {        // persisted (Node playback.json)
@@ -400,43 +534,73 @@ pub struct PlaybackCursor {        // persisted (Node playback.json)
 pub fn meaningful(range: &RangeRequest, len: ByteLen) -> bool; // GET only (the shell never calls it for HEAD); ≥ min(len, 64 KiB)
 
 pub enum CursorChange { Unchanged, Cleared, Moved(PlaybackCursor) }
-pub fn on_play(cursor: Option<&PlaybackCursor>, played: &PlayDescriptor) -> CursorChange; // metadata_source carry-over rule
-pub fn obsolete_prefetches(entries: &[TorrentEntry], cursor: Option<&PlaybackCursor>) -> Vec<Action>;
+pub fn on_play(cursor: Option<&PlaybackCursor>, played: &PlayDescriptor, config: Option<PrefetchConfig>) -> CursorChange; // disabled → Unchanged; metadata_source carry-over rule
+pub fn obsolete_prefetches(entries: &[TorrentEntry], cursor: Option<&PlaybackCursor>, backend: &[BackendFileStatus]) -> Vec<Action>;
 
 pub struct MetaVideo { pub id: String, pub season: Option<i64>, pub episode: Option<i64> }
+pub struct Meta { pub id: Option<String>, pub videos: Vec<MetaVideo> }
 pub fn following_episodes(videos: &[MetaVideo], current: &Episode, n: Ahead) -> Vec<ContentId>;
 
-/// One step of the prefetch loop. The shell performs the requested IO and calls again.
-pub enum PrefetchStep {
-    Idle,                                      // disabled or no cursor
-    RetryAt(Timestamp),
-    NeedMeta { sources: Vec<ManifestUrl> },
-    NeedStreams { episode: ContentId },
-    Try { candidate: PlayDescriptor },         // the shell ensures it with Intent::Prefetch
-    Done { retry_at: Timestamp },
+pub struct Prefetch {
+    cursor: PlaybackCursor, ahead: Ahead, window: Vec<ContentId>,
+    retry_at: Option<Timestamp>, wake_pending: bool, run: Run,
 }
-pub struct PrefetchState { /* cursor snapshot, window, known meta, candidates queue, generation */ }
-pub fn step(state: &PrefetchState, entries: &[TorrentEntry], now: Timestamp) -> PrefetchStep;
-pub fn rank_candidates(c: Vec<PlayDescriptor>, cursor: &PlaybackCursor) -> Vec<PlayDescriptor>; // same hash, then same source (stable)
+enum Run { Ready,
+           Meta { pending: VecDeque<ManifestUrl> },
+           Episodes { queue: VecDeque<ContentId> },
+           Candidates { queue: VecDeque<ContentId>, pending: VecDeque<PlayDescriptor>, layout_needed: bool } }
+pub enum PrefetchStep {
+    RetryAt(Timestamp),
+    NeedMeta { source: ManifestUrl },
+    NeedStreams { episode: ContentId },
+    NeedLayout { candidate: PlayDescriptor },
+    Try { candidate: PlayDescriptor },         // the shell ensures it with Intent::Prefetch
+}
+impl Prefetch {
+    pub fn new(cursor: PlaybackCursor, ahead: Ahead) -> Self;
+    pub fn cursor(&self) -> &PlaybackCursor;    // the shell persists it when metadata_source gets set
+    pub fn window(&self) -> &[ContentId];       // feeds cache protection
+    pub fn step(&mut self, entries: &[TorrentEntry], meta_sources: &[ManifestUrl], now: Timestamp) -> PrefetchStep;
+    pub fn on_meta(&mut self, meta: Option<&Meta>);                 // None = fetch failed
+    pub fn on_streams(&mut self, found: Option<Vec<PlayDescriptor>>); // ranks them; None = listing failed
+    pub fn on_layout(&mut self, layout: Option<&TorrentLayout>);    // exactly one video, else drop candidate
+    pub fn on_selected(&mut self, ok: bool);    // false → next candidate; true → re-check the same episode
+    pub fn wake(&mut self);                    // Node: retryAt = 0, plus the wake flag when a run is in progress
+}
 ```
 
+Invalid states are unrepresentable: a run is exactly one `Run` variant, and
+"disabled or no cursor" is `Option<Prefetch> = None` in the shell. A cursor
+move creates a new `Prefetch` (empty window, no retry time); clearing the
+cursor drops it. `step` is idempotent while waiting: calling it again without
+a reply returns the same request. There is no `Idle` or `Done`: every end of a
+run is `RetryAt(now + PREFETCH_RETRY)`, or an immediate new run when
+`wake_pending`.
+
 The shell owns the **generation counter**. Each cursor change increments it,
-and every IO result is discarded if the generation moved while it was in
-flight (Node `stalePrefetch`).
+every IO result is discarded if the generation moved while it was in flight
+(Node `stalePrefetch`), and the core stores no generation.
 
 ## 5. Imperative shell
 
 ### 5.1 `config.rs`
 
 `RawConfig` mirrors the JSON keys the NixOS module already produces (PARITY
-§6), so the existing config file can be reused. `Config: TryFrom<RawConfig>`
-yields: `Listen { host, port }`, `BaseUrl` (http(s), no trailing slash),
-`Token` (`[A-Za-z0-9_-]{24,128}`, constant-time compare), `CacheDir`/`StateDir`,
-`CacheLimits`, `Option<PrefetchConfig>`, `metadata_source: Option<ManifestUrl>`
-(paired with the synthetic metadata manifest from §4.3), `sources:
-Vec<StreamAddonUrl>` (each carrying its inline or default manifest),
-`default_trackers: Vec<Tracker>`, the parsed timing `Duration`s
-(`metadata_timeout`, `idle_release`, `maintenance_interval`), and
+§6), so the existing config file can be reused. Each `RawSource` is
+`{ name?, manifestUrl, manifest? }` and `RawConfig` also carries
+`addonRefreshMs`. `Config: TryFrom<RawConfig>` yields private fields exposed by
+read accessors (`listen()`, `base_url()`, `token()`, `play_key()`,
+`cache_dir()`, `state_dir()`, `limits()`, `prefetch()`, `metadata_source()`,
+`sources()`, `default_trackers()`, `metadata_timeout()`, `idle_release()`,
+`maintenance_interval()`, `addon_refresh()`, `backend()`): `Listen { host,
+port }`, `BaseUrl` (http(s), no trailing slash, `as_str()`), `Token`
+(`[A-Za-z0-9_-]{24,128}`, `matches()` in constant time), the derived
+`PlayKey`, `CacheDir`/`StateDir`, `CacheLimits`,
+`Option<PrefetchConfig>`, `metadata_source: Option<ManifestUrl>` (paired with
+the synthetic metadata manifest from §4.3), `sources: Vec<StreamAddonUrl>`
+(each carrying its inline or default manifest), `default_trackers:
+Vec<Tracker>`, the parsed timing `Duration`s (`metadata_timeout`,
+`idle_release`, `maintenance_interval`, `addon_refresh`), and
 `backend: BackendConfig::QBittorrent { url, username, password_file, … }`.
 Parsing de-duplicates sources by URL, drops one whose manifest id is
 `local.stremio.cache` or whose URL points back at this server, and accepts only
@@ -452,7 +616,7 @@ pub struct Capabilities { pub piece_map: bool, pub local_files: bool, pub sequen
 pub struct BackendRef(String);                 // opaque (qBittorrent: lowercase info hash)
 pub enum Locator { LocalPath(PathBuf), Http(Url), Redirect(Url) }
 pub enum Metadata { Pending, Ready(TorrentLayout) }
-pub struct BackendFileStatus { pub key: FileKey, pub done: bool, pub downloaded: u64 }
+pub struct BackendFileStatus { pub key: FileKey, pub done: bool, pub selected: bool, pub downloaded: u64 }
 pub struct BackendTorrentStatus { pub hash: InfoHash, pub peers: u32, pub speed: u64, pub stopped: bool, pub files: Vec<BackendFileStatus> }
 
 pub trait DownloadBackend: Send + Sync + 'static {
@@ -469,7 +633,14 @@ pub trait DownloadBackend: Send + Sync + 'static {
 }
 pub enum TorrentSource { Magnet, File(Vec<u8>) }  // a downloaded .torrent is uploaded as-is
 pub enum AnyBackend { QBittorrent(QbitBackend) /* , Native(..) later */ }
+impl DownloadBackend for AnyBackend { /* every method delegates to the inner backend */ }
+impl QbitBackend { pub fn new(url: Url, username: Option<String>, password: String, category: Option<String>) -> Self; }
 ```
+
+`BackendFileStatus::selected` is what `maintain` uses to park over selected
+files only. `AnyBackend` implements the trait by delegation, so the service is
+generic over one backend type. `QbitBackend::new` takes the already-read
+password and the configured category (default `stremio-debrief`).
 
 Tests use `FakeBackend` (in `tests/it/support`). It implements the trait
 over an in-memory torrent table and real files in a temp directory, and it can
@@ -483,6 +654,8 @@ be scripted: metadata delay, piece arrival rate, failures.
 `/meta/{type}/{id}.json` (15 s), and `.torrent` URLs (8 s timeout, 16 MiB cap,
 `proxyHeaders.request` forwarded). It deserializes into permissive DTOs, then
 calls `core::stremio::classify` and `core::torrent::parse_torrent_file`.
+`Addons::streams` returns `(SourceId, Vec<StreamCandidate>)`: already
+classified and converted, with the `.torrent` download done inside `addons`.
 Failures from one source are logged and skipped (Node parity:
 `Promise.allSettled`). A `.torrent` downloaded for a stream is kept under
 `stateDir/torrents/<hash>.torrent`; after metadata resolves, the service also
@@ -503,15 +676,19 @@ torrent row and all its file rows inside one `BEGIN IMMEDIATE` transaction) and
 ### 5.5 `service.rs` — `Debrief<B: DownloadBackend>`
 
 - Holds `Config`, `Store`, `Addons`, `B`, and `Mutex<LiveState>`. `LiveState`
-  contains readers and pending counts, in-flight `ensure`s (single-flight per
-  hash), the eviction gate (`hash → Notify`), and the prefetch generation and
-  state.
+  contains readers and pending counts, `live_access` (backend reads) and
+  `direct_access` (direct file views), in-flight `ensure`s (single-flight per
+  hash), the eviction gate (`hash → Notify`), the prefetch generation and
+  `Option<Prefetch>`. `Debrief::config()` and `Debrief::play_key()` expose the
+  parsed configuration to `http.rs`.
 - **One mutation lock** (`tokio::sync::Mutex<()>`) serializes every operation
   that changes cache state: select, pause, resume, evict, maintenance and
   obsolete-prefetch cancellation. This mirrors the Node `selection` promise
-  chain and is what makes the core's snapshot-based decisions safe.
+  chain and is what makes the core's snapshot-based decisions safe. Pause
+  checks the reader counts under this lock before calling the infallible
+  `TorrentEntry::pause`.
 - Readers are RAII guards (`ReadGuard`). Dropping one decrements the count and
-  records `live_access`.
+  records `live_access` (backend) or `direct_access` (direct file view).
 - Order of effects for each `Action`: **persist first, then call the backend**.
   `maintain` reconciles drift on the next tick (every 5 s).
 - Background tasks: maintenance tick (5 s) and the prefetch driver (woken by
@@ -520,7 +697,10 @@ torrent row and all its file rows inside one `BEGIN IMMEDIATE` transaction) and
 
 Use cases exposed to `http.rs`: `streams(ContentRef)`,
 `open(PlayDescriptor, Option<&str> range, Method) -> PlayResponse`, `pause`,
-`resume`, `evict`, `downloads()`, `sources()`.
+`resume`, `evict`, `downloads()`, `sources()`. `SourceInfo.id` is
+`Option<SourceId>`: absent when the manifest has no `id`. `PlayBody` is
+deliberately minimal in the skeleton; T5.1/T6.1 define a `'static` body holding
+an RAII read guard over the `Arc`-shared live state and backend.
 
 `open` flow (PARITY §3.5 is authoritative):
 
@@ -565,3 +745,7 @@ and the error status.
 | cache full / no disk | 507 | cacheFull / noDisk |
 | info hash already in qBittorrent outside our category | 502 | foreignTorrent (D7) |
 | backend or addon failure | 502 | backend message |
+
+`BackendError` maps variant to variant into `ServiceError`: `Unavailable(msg)`
+→ `Backend(msg)`, `NotFound` → `NotFound`, `UnsafePath` → `UnsafePath`,
+`Stopped` → `Stopped`, `ForeignTorrent` → `ForeignTorrent`.

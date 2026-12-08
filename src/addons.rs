@@ -4,7 +4,7 @@ use url::Url;
 
 use crate::core::prefetch::MetaVideo;
 use crate::core::stremio::{
-    AddonManifest, ContentRef, ManifestUrl, RawStreamFields, SourceId, StreamAddonUrl,
+    AddonManifest, ContentRef, ManifestUrl, SourceId, StreamAddonUrl, StreamCandidate,
     StreamExtras, StremioType,
 };
 use crate::core::torrent::MetaInfo;
@@ -30,7 +30,7 @@ impl Addons {
         todo!()
     }
 
-    pub async fn streams(&self, content: &ContentRef) -> Vec<(SourceId, Vec<RawStreamFields>)> {
+    pub async fn streams(&self, content: &ContentRef) -> Vec<(SourceId, Vec<StreamCandidate>)> {
         todo!()
     }
 

@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
+use subtle::ConstantTimeEq;
 use url::Url;
 
-use crate::core::cache::CacheLimits;
+use crate::core::cache::{CacheLimits, CacheLimitsError};
 use crate::core::prefetch::PrefetchConfig;
-use crate::core::stremio::{ManifestUrl, StreamAddonUrl};
+use crate::core::stremio::{ManifestUrl, PlayKey, StreamAddonUrl};
 use crate::core::torrent::Tracker;
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -28,6 +30,7 @@ pub struct RawConfig {
     pub metadata_timeout_ms: Option<u64>,
     pub idle_release_ms: Option<u64>,
     pub maintenance_interval_ms: Option<u64>,
+    pub addon_refresh_ms: Option<u64>,
     pub backend: Option<RawBackend>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -38,6 +41,7 @@ pub struct RawConfig {
 pub struct RawSource {
     pub name: Option<String>,
     pub manifest_url: String,
+    pub manifest: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -54,20 +58,88 @@ pub struct RawBackend {
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    pub listen: Listen,
-    pub base_url: BaseUrl,
-    pub token: Token,
-    pub cache_dir: PathBuf,
-    pub state_dir: PathBuf,
-    pub limits: CacheLimits,
-    pub prefetch: Option<PrefetchConfig>,
-    pub metadata_source: Option<ManifestUrl>,
-    pub sources: Vec<StreamAddonUrl>,
-    pub default_trackers: Vec<Tracker>,
-    pub metadata_timeout: std::time::Duration,
-    pub idle_release: std::time::Duration,
-    pub maintenance_interval: std::time::Duration,
-    pub backend: BackendConfig,
+    listen: Listen,
+    base_url: BaseUrl,
+    token: Token,
+    play_key: PlayKey,
+    cache_dir: PathBuf,
+    state_dir: PathBuf,
+    limits: CacheLimits,
+    prefetch: Option<PrefetchConfig>,
+    metadata_source: Option<ManifestUrl>,
+    sources: Vec<StreamAddonUrl>,
+    default_trackers: Vec<Tracker>,
+    metadata_timeout: Duration,
+    idle_release: Duration,
+    maintenance_interval: Duration,
+    addon_refresh: Duration,
+    backend: BackendConfig,
+}
+
+impl Config {
+    pub fn listen(&self) -> Listen {
+        self.listen
+    }
+
+    pub fn base_url(&self) -> &BaseUrl {
+        &self.base_url
+    }
+
+    pub fn token(&self) -> &Token {
+        &self.token
+    }
+
+    pub fn play_key(&self) -> &PlayKey {
+        &self.play_key
+    }
+
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    pub fn limits(&self) -> &CacheLimits {
+        &self.limits
+    }
+
+    pub fn prefetch(&self) -> Option<PrefetchConfig> {
+        self.prefetch
+    }
+
+    pub fn metadata_source(&self) -> Option<&ManifestUrl> {
+        self.metadata_source.as_ref()
+    }
+
+    pub fn sources(&self) -> &[StreamAddonUrl] {
+        &self.sources
+    }
+
+    pub fn default_trackers(&self) -> &[Tracker] {
+        &self.default_trackers
+    }
+
+    pub fn metadata_timeout(&self) -> Duration {
+        self.metadata_timeout
+    }
+
+    pub fn idle_release(&self) -> Duration {
+        self.idle_release
+    }
+
+    pub fn maintenance_interval(&self) -> Duration {
+        self.maintenance_interval
+    }
+
+    pub fn addon_refresh(&self) -> Duration {
+        self.addon_refresh
+    }
+
+    pub fn backend(&self) -> &BackendConfig {
+        &self.backend
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,8 +151,22 @@ pub struct Listen {
 #[derive(Clone, Debug)]
 pub struct BaseUrl(Url);
 
+impl BaseUrl {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Token(String);
+
+impl Token {
+    pub fn matches(&self, candidate: &str) -> bool {
+        let expected = self.0.as_bytes();
+        let actual = candidate.as_bytes();
+        expected.len() == actual.len() && bool::from(expected.ct_eq(actual))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum BackendConfig {
@@ -106,4 +192,6 @@ pub enum ConfigError {
     Missing(&'static str),
     #[error("{0}")]
     Invalid(String),
+    #[error(transparent)]
+    Limits(#[from] CacheLimitsError),
 }

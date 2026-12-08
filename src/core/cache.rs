@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
 
 use crate::backend::BackendFileStatus;
 use crate::core::Timestamp;
@@ -10,6 +11,16 @@ use crate::core::torrent::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ByteSize(u64);
+
+impl ByteSize {
+    pub fn new(bytes: u64) -> Self {
+        Self(bytes)
+    }
+
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Origin {
@@ -68,6 +79,16 @@ pub struct PeerHints {
 #[derive(Clone, Debug)]
 pub struct NonEmptyMap<K, V>(BTreeMap<K, V>);
 
+impl<K: Ord, V> NonEmptyMap<K, V> {
+    fn new(map: BTreeMap<K, V>) -> Option<Self> {
+        if map.is_empty() {
+            None
+        } else {
+            Some(Self(map))
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TorrentEntry {
     hash: InfoHash,
@@ -81,8 +102,51 @@ impl TorrentEntry {
         todo!()
     }
 
-    pub fn pause(self) -> Result<Self, (Self, Busy)> {
-        todo!()
+    pub fn hash(&self) -> InfoHash {
+        self.hash
+    }
+
+    pub fn peers(&self) -> &PeerHints {
+        &self.peers
+    }
+
+    pub fn run(&self) -> RunState {
+        self.run
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = &CachedFile> {
+        self.files.0.values()
+    }
+
+    pub fn file(&self, idx: FileIdx) -> Option<&CachedFile> {
+        self.files.0.get(&idx)
+    }
+
+    pub fn restore(
+        hash: InfoHash,
+        peers: PeerHints,
+        run: RunState,
+        files: Vec<CachedFile>,
+    ) -> Option<Self> {
+        let mut map = BTreeMap::new();
+        for file in files {
+            if map.insert(file.idx, file).is_some() {
+                return None;
+            }
+        }
+        NonEmptyMap::new(map).map(|files| Self {
+            hash,
+            peers,
+            run,
+            files,
+        })
+    }
+
+    pub fn pause(self) -> Self {
+        Self {
+            run: RunState::Paused,
+            ..self
+        }
     }
 
     pub fn resume(self) -> Self {
@@ -110,15 +174,12 @@ impl TorrentEntry {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("torrent is busy")]
-pub struct Busy;
-
 #[derive(Clone, Debug, Default)]
 pub struct Live {
     pub readers: HashMap<InfoHash, u32>,
     pub pending: HashMap<InfoHash, u32>,
     pub live_access: HashMap<InfoHash, Timestamp>,
+    pub direct_access: HashMap<InfoHash, Timestamp>,
     pub evicting: HashSet<InfoHash>,
 }
 
@@ -131,6 +192,32 @@ pub struct DiskUsage {
 pub struct CacheLimits {
     max_cache: ByteSize,
     min_free: ByteSize,
+}
+
+impl CacheLimits {
+    pub fn new(max_cache: ByteSize, min_free: ByteSize) -> Result<Self, CacheLimitsError> {
+        if max_cache.get() == 0 {
+            return Err(CacheLimitsError::ZeroMaxCache);
+        }
+        Ok(Self {
+            max_cache,
+            min_free,
+        })
+    }
+
+    pub fn max_cache(&self) -> ByteSize {
+        self.max_cache
+    }
+
+    pub fn min_free(&self) -> ByteSize {
+        self.min_free
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CacheLimitsError {
+    #[error("max cache must be greater than zero")]
+    ZeroMaxCache,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +236,32 @@ pub struct Protected {
 #[derive(Clone, Debug)]
 pub struct NonEmpty<T>(Vec<T>);
 
+impl<T> NonEmpty<T> {
+    pub fn new(items: Vec<T>) -> Option<Self> {
+        if items.is_empty() {
+            None
+        } else {
+            Some(Self(items))
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.0.iter()
+    }
+
+    pub fn into_vec(self) -> Vec<T> {
+        self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum EvictionPlan {
     NothingNeeded,
@@ -156,6 +269,7 @@ pub enum EvictionPlan {
     Insufficient { evict: Vec<InfoHash> },
 }
 
+#[expect(clippy::too_many_arguments)]
 pub fn plan_eviction(
     entries: &[TorrentEntry],
     live: &Live,
@@ -170,6 +284,12 @@ pub fn plan_eviction(
     todo!()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Candidate {
+    New(ByteLen),
+    Tracked { done: bool },
+}
+
 #[derive(Clone, Debug)]
 pub enum Admission {
     Admit {
@@ -179,7 +299,11 @@ pub enum Admission {
         drop: NonEmpty<FileKey>,
         evict: Vec<InfoHash>,
     },
-    Refuse(AdmissionError),
+    Refuse {
+        error: AdmissionError,
+        evict: Vec<InfoHash>,
+        drop: Vec<FileKey>,
+    },
 }
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
@@ -190,6 +314,7 @@ pub enum AdmissionError {
     NoDisk,
 }
 
+#[expect(clippy::too_many_arguments)]
 pub fn admit(
     entries: &[TorrentEntry],
     live: &Live,
@@ -197,7 +322,7 @@ pub fn admit(
     usage: DiskUsage,
     limits: &CacheLimits,
     key: FileKey,
-    new_file: Option<ByteLen>,
+    candidate: Candidate,
     intent: &Intent,
     now: Timestamp,
 ) -> Admission {
@@ -217,6 +342,7 @@ pub enum Action {
     WakePrefetch,
 }
 
+#[expect(clippy::too_many_arguments)]
 pub fn maintain(
     entries: &[TorrentEntry],
     live: &Live,
@@ -224,7 +350,7 @@ pub fn maintain(
     protect: &Protected,
     usage: DiskUsage,
     limits: &CacheLimits,
-    idle_release: std::time::Duration,
+    idle_release: Duration,
     now: Timestamp,
 ) -> Vec<Action> {
     todo!()
