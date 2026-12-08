@@ -62,8 +62,7 @@ pub struct StremioType(String);
 
 impl StremioType {
     pub fn parse(raw: &str) -> Option<Self> {
-        (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_lowercase()))
-            .then(|| Self(raw.to_string()))
+        (!raw.is_empty() && !raw.chars().any(char::is_control)).then(|| Self(raw.to_string()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -178,8 +177,17 @@ impl SourceId {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ManifestUrl(Url);
+
+impl fmt::Debug for ManifestUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManifestUrl")
+            .field("scheme", &self.0.scheme())
+            .field("host", &self.0.host_str())
+            .finish()
+    }
+}
 
 impl ManifestUrl {
     pub fn parse(raw: &str) -> Result<Self, AddonUrlError> {
@@ -214,7 +222,11 @@ pub struct StreamAddonUrl {
 impl StreamAddonUrl {
     pub fn parse(raw: &str) -> Result<Self, AddonUrlError> {
         let mut url = ManifestUrl::parse(raw)?;
-        let flavor = if url.0.host_str() == Some("torrentio.strem.fun") {
+        let flavor = if url
+            .0
+            .host_str()
+            .is_some_and(|host| host.trim_end_matches('.') == "torrentio.strem.fun")
+        {
             AddonFlavor::Torrentio {
                 stripped: strip_debrid(&mut url.0),
             }
@@ -233,55 +245,94 @@ fn hex_value(byte: u8) -> Option<u8> {
     char::from(byte).to_digit(16).map(|digit| digit as u8)
 }
 
-fn percent_decode(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while let Some(&byte) = bytes.get(index) {
-        if byte == b'%' {
-            let high = hex_value(*bytes.get(index + 1)?)?;
-            let low = hex_value(*bytes.get(index + 2)?)?;
-            out.push(high << 4 | low);
-            index += 3;
+fn percent_decode(mut raw: Vec<u8>) -> Vec<u8> {
+    for _ in 0..8 {
+        let mut out = Vec::with_capacity(raw.len());
+        let mut index = 0;
+        while let Some(&byte) = raw.get(index) {
+            if byte == b'%'
+                && let (Some(high), Some(low)) = (
+                    raw.get(index + 1).copied().and_then(hex_value),
+                    raw.get(index + 2).copied().and_then(hex_value),
+                )
+            {
+                out.push(high << 4 | low);
+                index += 3;
+            } else {
+                out.push(byte);
+                index += 1;
+            }
+        }
+        if out == raw {
+            return out;
+        }
+        raw = out;
+    }
+    raw
+}
+
+fn strip_options(raw: &str, separator: u8) -> (String, Vec<String>) {
+    let decoded = percent_decode(raw.as_bytes().to_vec());
+    let mut kept: Vec<Vec<u8>> = Vec::new();
+    let mut stripped = Vec::new();
+    for option in decoded.split(|byte| *byte == separator) {
+        if option.is_empty() {
+            continue;
+        }
+        let key = option
+            .split(|byte| *byte == b'=')
+            .next()
+            .unwrap_or_default();
+        let key = String::from_utf8_lossy(key).to_ascii_lowercase();
+        if option.contains(&b'=') && DEBRID_KEYS.contains(&key.as_str()) {
+            stripped.push(key);
         } else {
-            out.push(byte);
-            index += 1;
+            kept.push(option.to_vec());
         }
     }
-    String::from_utf8(out).ok()
+    let joined = kept.join(&[separator][..]);
+    (String::from_utf8_lossy(&joined).into_owned(), stripped)
 }
 
 fn strip_debrid(url: &mut Url) -> Vec<String> {
+    let mut stripped = Vec::new();
     let segments: Vec<String> = url
         .path_segments()
         .map(|segments| segments.map(str::to_string).collect())
         .unwrap_or_default();
-    if segments.len() < 2 {
-        return Vec::new();
-    }
-    let Some(decoded) = percent_decode(&segments[0]) else {
-        return Vec::new();
-    };
-    let mut kept = Vec::new();
-    let mut stripped = Vec::new();
-    for option in decoded.split('|') {
-        match option.split_once('=') {
-            Some((key, _)) if DEBRID_KEYS.contains(&key.to_ascii_lowercase().as_str()) => {
-                stripped.push(key.to_ascii_lowercase());
-            }
-            _ => kept.push(option),
+    if segments.len() >= 2 {
+        let (kept, removed) = strip_options(&segments[0], b'|');
+        if !removed.is_empty() {
+            stripped.extend(removed);
+            let tail = segments[1..].join("/");
+            let path = if kept.is_empty() {
+                format!("/{tail}")
+            } else {
+                format!("/{kept}/{tail}")
+            };
+            url.set_path(&path);
         }
     }
-    if stripped.is_empty() {
-        return stripped;
+    let query = url.query().map(str::to_string);
+    if let Some(query) = query {
+        let (kept, removed) = strip_options(&query, b'&');
+        if !removed.is_empty() {
+            stripped.extend(removed);
+            url.set_query((!kept.is_empty()).then_some(kept.as_str()));
+        }
     }
-    let tail = segments[1..].join("/");
-    let path = if kept.is_empty() {
-        format!("/{tail}")
-    } else {
-        format!("/{}/{tail}", kept.join("|"))
-    };
-    url.set_path(&path);
+    let fragment = url.fragment().map(str::to_string);
+    if let Some(fragment) = fragment {
+        let (kept, removed) = strip_options(&fragment, b'&');
+        if !removed.is_empty() {
+            stripped.extend(removed);
+            url.set_fragment((!kept.is_empty()).then_some(kept.as_str()));
+        }
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+    }
     stripped
 }
 
@@ -414,7 +465,7 @@ pub fn classify(raw: &RawStreamFields) -> StreamTarget {
             trackers,
             web_seeds: Vec::new(),
             private: false,
-            filename_hint: raw.filename.clone(),
+            filename_hint: raw.filename.clone().and_then(non_empty_owned),
         });
     }
     if let Some(link) = raw.url.as_deref()
@@ -434,7 +485,11 @@ pub fn classify(raw: &RawStreamFields) -> StreamTarget {
             trackers,
             web_seeds: parts.web_seeds,
             private: parts.private,
-            filename_hint: raw.filename.clone().or(parts.filename_hint),
+            filename_hint: raw
+                .filename
+                .clone()
+                .and_then(non_empty_owned)
+                .or_else(|| parts.filename_hint.and_then(non_empty_owned)),
         });
     }
     let chosen = raw
@@ -460,7 +515,7 @@ pub fn classify(raw: &RawStreamFields) -> StreamTarget {
         file: choice,
         extra: StreamExtras {
             proxy_headers: raw.proxy_headers.clone(),
-            filename_hint: raw.filename.clone(),
+            filename_hint: raw.filename.clone().and_then(non_empty_owned),
             trackers,
         },
     }
@@ -509,6 +564,16 @@ pub struct CachedFileView {
     pub filename: String,
     pub len: ByteLen,
     pub source: SourceId,
+    pub content: ContentRef,
+    pub trackers: Vec<Tracker>,
+    pub web_seeds: Vec<WebSeed>,
+    pub private: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceLabel {
+    pub id: SourceId,
+    pub name: String,
 }
 
 fn choice_key(choice: FileChoice) -> i64 {
@@ -518,23 +583,31 @@ fn choice_key(choice: FileChoice) -> i64 {
     }
 }
 
+fn non_empty(raw: &str) -> Option<&str> {
+    (!raw.is_empty()).then_some(raw)
+}
+
+fn non_empty_owned(raw: String) -> Option<String> {
+    (!raw.is_empty()).then_some(raw)
+}
+
 pub fn present(
     content: &ContentRef,
     cached: &[CachedFileView],
-    per_source: Vec<(SourceId, Vec<StreamCandidate>)>,
+    per_source: Vec<(SourceLabel, Vec<StreamCandidate>)>,
 ) -> Vec<Offer> {
     let mut offers: Vec<Offer> = Vec::new();
     let mut seen: HashMap<(InfoHash, i64), usize> = HashMap::new();
-    for file in cached {
+    for file in cached.iter().filter(|file| file.content == *content) {
         seen.insert((file.hash, i64::from(file.idx.get())), offers.len());
         offers.push(Offer {
             link: PlayDescriptor {
                 torrent: TorrentRef {
                     hash: file.hash,
                     choice: FileChoice::Exact(file.idx),
-                    trackers: Vec::new(),
-                    web_seeds: Vec::new(),
-                    private: false,
+                    trackers: file.trackers.clone(),
+                    web_seeds: file.web_seeds.clone(),
+                    private: file.private,
                     filename_hint: Some(file.filename.clone()),
                 },
                 origin: Origin {
@@ -575,8 +648,16 @@ pub fn present(
             };
             let binge_group = format!(
                 "{CACHE_BINGE_PREFIX}{}",
-                candidate.binge_group.as_deref().unwrap_or(source.as_str())
+                candidate
+                    .binge_group
+                    .as_deref()
+                    .and_then(non_empty)
+                    .unwrap_or(source.name.as_str())
             );
+            let label = non_empty(&candidate.label).unwrap_or(source.name.as_str());
+            let description = non_empty(&candidate.description)
+                .unwrap_or(source.name.as_str())
+                .to_string();
             let filename = candidate.torrent.filename_hint.clone();
             seen.insert(key, offers.len());
             offers.push(Offer {
@@ -584,7 +665,7 @@ pub fn present(
                     torrent: candidate.torrent,
                     origin: Origin {
                         content: content.clone(),
-                        source: source.clone(),
+                        source: source.id.clone(),
                     },
                 },
                 freshness: if is_cached {
@@ -592,8 +673,8 @@ pub fn present(
                 } else {
                     Freshness::Downloadable
                 },
-                title: format!("{CACHE_NAME} {mark}\n{}", candidate.label),
-                description: candidate.description,
+                title: format!("{CACHE_NAME} {mark}\n{label}"),
+                description,
                 hints: OfferHints {
                     filename,
                     binge_group: Some(binge_group),
@@ -774,6 +855,7 @@ impl PlayDescriptor {
         let filename_hint = value
             .get("filename")
             .and_then(Value::as_str)
+            .filter(|filename| !filename.is_empty())
             .map(str::to_string);
         let source = value
             .get("sourceId")
@@ -975,38 +1057,73 @@ mod tests {
     }
 
     #[test]
+    fn s_type_table() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("", None),
+            ("movie", Some("movie")),
+            ("TV", Some("TV")),
+            ("anime.series", Some("anime.series")),
+            ("a b", Some("a b")),
+            ("bad\nkind", None),
+            ("bad\u{7f}", None),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(
+                StremioType::parse(raw).map(|kind| kind.as_str().to_string()),
+                expected.map(str::to_string),
+                "{raw:?}"
+            );
+        }
+        assert!(kind("anime").is_episodic());
+        assert!(kind("series").is_episodic());
+        assert!(!kind("movie").is_episodic());
+        assert!(!kind("TV").is_episodic());
+    }
+
+    #[test]
     #[rustfmt::skip]
     fn s_addon_url_table() {
-        type Expected = Result<(&'static str, Option<&'static str>, &'static [&'static str]), AddonUrlError>;
+        type Expected = Result<(&'static str, Option<&'static str>, Option<&'static str>, &'static [&'static str]), AddonUrlError>;
         let cases: &[(&str, Expected)] = &[
-            ("https://example.com/manifest.json", Ok(("/manifest.json", None, &[]))),
-            ("https://example.com/manifest.json?x=1", Ok(("/manifest.json", Some("x=1"), &[]))),
+            ("https://example.com/manifest.json", Ok(("/manifest.json", None, None, &[]))),
+            ("https://example.com/manifest.json?x=1", Ok(("/manifest.json", Some("x=1"), None, &[]))),
+            ("https://example.com/xmanifest.json", Err(AddonUrlError::NotManifest)),
             ("not a url", Err(AddonUrlError::InvalidUrl)),
             ("ftp://example.com/manifest.json", Err(AddonUrlError::InvalidUrl)),
             ("https://example.com/manifest.json/", Err(AddonUrlError::NotManifest)),
             ("https://example.com/stremio/v1", Err(AddonUrlError::NotManifest)),
             ("https://example.com/", Err(AddonUrlError::NotManifest)),
-            ("https://torrentio.strem.fun/manifest.json", Ok(("/manifest.json", None, &[]))),
-            ("https://torrentio.strem.fun/realdebrid=ABC/manifest.json", Ok(("/manifest.json", None, &["realdebrid"]))),
-            ("https://torrentio.strem.fun/realdebrid=ABC|sort=qualitysize/manifest.json", Ok(("/sort=qualitysize/manifest.json", None, &["realdebrid"]))),
-            ("https://torrentio.strem.fun/sort=qualitysize|realdebrid=ABC|language=english/manifest.json", Ok(("/sort=qualitysize|language=english/manifest.json", None, &["realdebrid"]))),
-            ("https://torrentio.strem.fun/alldebrid=K|premiumize=K|debridlink=K|easydebrid=K|offcloud=K|putio=K|torbox=K|debridoptions=x|realdebrid=K/manifest.json", Ok(("/manifest.json", None, &["alldebrid", "premiumize", "debridlink", "easydebrid", "offcloud", "putio", "torbox", "debridoptions", "realdebrid"]))),
-            ("https://torrentio.strem.fun/debridoptions=nosort|sort=qualitysize/manifest.json", Ok(("/sort=qualitysize/manifest.json", None, &["debridoptions"]))),
-            ("https://torrentio.strem.fun/realdebridx=ABC/manifest.json", Ok(("/realdebridx=ABC/manifest.json", None, &[]))),
-            ("https://torrentio.strem.fun/RealDebrid=ABC/manifest.json", Ok(("/manifest.json", None, &["realdebrid"]))),
-            ("https://torrentio.strem.fun/realdebrid/manifest.json", Ok(("/realdebrid/manifest.json", None, &[]))),
-            ("https://example.com/realdebrid=ABC/manifest.json", Ok(("/realdebrid=ABC/manifest.json", None, &[]))),
-            ("https://torrentio.strem.fun.evil.com/realdebrid=K/manifest.json", Ok(("/realdebrid=K/manifest.json", None, &[]))),
-            ("https://eu.torrentio.strem.fun/realdebrid=K/manifest.json", Ok(("/realdebrid=K/manifest.json", None, &[]))),
-            ("https://torrentio.strem.fun/realdebrid%3DK%7Csort%3Dqualitysize/manifest.json", Ok(("/sort=qualitysize/manifest.json", None, &["realdebrid"]))),
-            ("https://torrentio.strem.fun/realdebrid=ABC|sort=qualitysize/manifest.json?x=1", Ok(("/sort=qualitysize/manifest.json", Some("x=1"), &["realdebrid"]))),
-            ("http://torrentio.strem.fun/realdebrid=K/manifest.json", Ok(("/manifest.json", None, &["realdebrid"]))),
+            ("https://torrentio.strem.fun/manifest.json", Ok(("/manifest.json", None, None, &[]))),
+            ("https://torrentio.strem.fun./realdebrid=K/manifest.json", Ok(("/manifest.json", None, None, &["realdebrid"]))),
+            ("https://torrentio.strem.fun/realdebrid=ABC/manifest.json", Ok(("/manifest.json", None, None, &["realdebrid"]))),
+            ("https://torrentio.strem.fun/realdebrid=ABC|sort=qualitysize/manifest.json", Ok(("/sort=qualitysize/manifest.json", None, None, &["realdebrid"]))),
+            ("https://torrentio.strem.fun/sort=qualitysize|realdebrid=ABC|language=english/manifest.json", Ok(("/sort=qualitysize|language=english/manifest.json", None, None, &["realdebrid"]))),
+            ("https://torrentio.strem.fun/alldebrid=K|premiumize=K|debridlink=K|easydebrid=K|offcloud=K|putio=K|torbox=K|debridoptions=x|realdebrid=K/manifest.json", Ok(("/manifest.json", None, None, &["alldebrid", "premiumize", "debridlink", "easydebrid", "offcloud", "putio", "torbox", "debridoptions", "realdebrid"]))),
+            ("https://torrentio.strem.fun/debridoptions=nosort|sort=qualitysize/manifest.json", Ok(("/sort=qualitysize/manifest.json", None, None, &["debridoptions"]))),
+            ("https://torrentio.strem.fun/realdebridx=ABC/manifest.json", Ok(("/realdebridx=ABC/manifest.json", None, None, &[]))),
+            ("https://torrentio.strem.fun/RealDebrid=ABC/manifest.json", Ok(("/manifest.json", None, None, &["realdebrid"]))),
+            ("https://torrentio.strem.fun/realdebrid/manifest.json", Ok(("/realdebrid/manifest.json", None, None, &[]))),
+            ("https://example.com/realdebrid=ABC/manifest.json", Ok(("/realdebrid=ABC/manifest.json", None, None, &[]))),
+            ("https://torrentio.strem.fun.evil.com/realdebrid=K/manifest.json", Ok(("/realdebrid=K/manifest.json", None, None, &[]))),
+            ("https://eu.torrentio.strem.fun/realdebrid=K/manifest.json", Ok(("/realdebrid=K/manifest.json", None, None, &[]))),
+            ("https://torrentio.strem.fun/realdebrid%3DK%7Csort%3Dqualitysize/manifest.json", Ok(("/sort=qualitysize/manifest.json", None, None, &["realdebrid"]))),
+            ("https://torrentio.strem.fun/realdebrid%253DK%257Csort%253Dx/manifest.json", Ok(("/sort=x/manifest.json", None, None, &["realdebrid"]))),
+            ("https://torrentio.strem.fun/realdebrid=K%FF|sort=x/manifest.json", Ok(("/sort=x/manifest.json", None, None, &["realdebrid"]))),
+            ("https://torrentio.strem.fun/realdebrid=K||sort=x/manifest.json", Ok(("/sort=x/manifest.json", None, None, &["realdebrid"]))),
+            ("https://torrentio.strem.fun/realdebrid=ABC|sort=qualitysize/manifest.json?x=1", Ok(("/sort=qualitysize/manifest.json", Some("x=1"), None, &["realdebrid"]))),
+            ("https://torrentio.strem.fun/sort=x/manifest.json?realdebrid=Q&y=2", Ok(("/sort=x/manifest.json", Some("y=2"), None, &["realdebrid"]))),
+            ("https://torrentio.strem.fun/sort=x/manifest.json#realdebrid=Q&z=3", Ok(("/sort=x/manifest.json", None, Some("z=3"), &["realdebrid"]))),
+            ("https://user:pass@torrentio.strem.fun/realdebrid=K/manifest.json", Ok(("/manifest.json", None, None, &["realdebrid"]))),
+            ("http://torrentio.strem.fun/realdebrid=K/manifest.json", Ok(("/manifest.json", None, None, &["realdebrid"]))),
         ];
         for (raw, expected) in cases {
             match (StreamAddonUrl::parse(raw), expected) {
-                (Ok(parsed), Ok((path, query, stripped))) => {
+                (Ok(parsed), Ok((path, query, fragment, stripped))) => {
                     assert_eq!(parsed.url.as_url().path(), *path, "{raw}");
                     assert_eq!(parsed.url.as_url().query(), *query, "{raw}");
+                    assert_eq!(parsed.url.as_url().fragment(), *fragment, "{raw}");
+                    assert!(parsed.url.as_url().username().is_empty(), "{raw}");
+                    assert!(parsed.url.as_url().password().is_none(), "{raw}");
                     let actual: Vec<&str> = match &parsed.flavor {
                         AddonFlavor::Torrentio { stripped } => stripped.iter().map(String::as_str).collect(),
                         AddonFlavor::Generic => Vec::new(),
@@ -1017,6 +1134,39 @@ mod tests {
                 (actual, expected) => panic!("{raw}: {actual:?} vs {expected:?}"),
             }
         }
+        let default = StreamAddonUrl::parse("https://example.com/manifest.json").unwrap().manifest;
+        assert_eq!((default.id, default.id_prefixes), (None, None), "AU-default");
+        assert_eq!(default.name, "Torrent", "AU-default");
+        let types = vec![kind("movie"), kind("series"), kind("anime"), kind("other")];
+        assert_eq!(default.types, types, "AU-default");
+        assert_eq!(default.stream, vec![ResourceScope { types: Some(types), id_prefixes: None }], "AU-default");
+        assert!(default.meta.is_empty(), "AU-default");
+    }
+
+    #[test]
+    fn s_manifest_url_debug() {
+        let url = ManifestUrl::parse(
+            "https://user:secret@example.com/addon-secret/manifest.json?token=TOPSECRET#FRAGSECRET",
+        )
+        .unwrap();
+        let debug = format!("{url:?}");
+        assert!(
+            debug.contains("https") && debug.contains("example.com"),
+            "{debug}"
+        );
+        for secret in ["user", "secret", "addon-secret", "TOPSECRET", "FRAGSECRET"] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+        let addon = StreamAddonUrl::parse(
+            "https://user:pass@torrentio.strem.fun/realdebrid=TOPSECRET|sort=x/manifest.json?realdebrid=TOPSECRET",
+        )
+        .unwrap();
+        let debug = format!("{addon:?}");
+        assert!(debug.contains("torrentio.strem.fun"), "{debug}");
+        assert!(
+            !debug.contains("TOPSECRET") && !debug.contains("pass"),
+            "{debug}"
+        );
     }
 
     fn scope(types: Option<&[&str]>, prefixes: Option<&[&str]>) -> ResourceScope {
@@ -1161,6 +1311,10 @@ mod tests {
             ("CL30", with(|r| { r.torrent_url = Some(String::new()); r.url = Some("https://x/b.torrent".into()); }), file("https://x/b.torrent", FileChoice::LargestVideo, &[], None, &[])),
             ("CL31", with(|r| { r.url = Some(magnet(H, &[], &[], Some("Show+E1"))); r.filename = Some("f.mkv".into()); }), torrent(h, FileChoice::LargestVideo, &[], &[], false, Some("f.mkv"))),
             ("CL32", with(|r| r.url = Some(magnet(H, &[], &[], Some("Show+E1")))), torrent(h, FileChoice::LargestVideo, &[], &[], false, Some("Show E1"))),
+            ("CL34", with(|r| { r.url = Some(magnet(H, &[], &[], Some("Show+E1"))); r.filename = Some(String::new()); }), torrent(h, FileChoice::LargestVideo, &[], &[], false, Some("Show E1"))),
+            ("CL35", with(|r| r.url = Some(magnet(H, &[], &[], Some("")))), torrent(h, FileChoice::LargestVideo, &[], &[], false, None)),
+            ("CL36", with(|r| { r.url = Some("https://x/a.torrent".into()); r.filename = Some(String::new()); }), file("https://x/a.torrent", FileChoice::LargestVideo, &[], None, &[])),
+            ("CL37", with(|r| { r.info_hash = Some(H.into()); r.filename = Some(String::new()); }), torrent(h, FileChoice::LargestVideo, &[], &[], false, None)),
         ];
         for (name, fields, expected) in cases {
             assert_eq!(classify(&fields), expected, "{name}");
@@ -1174,12 +1328,28 @@ mod tests {
         len: u64,
         source: &SourceId,
     ) -> CachedFileView {
+        cached_at(hash, idx, filename, len, source, "series", "tt9:1:1")
+    }
+
+    fn cached_at(
+        hash: InfoHash,
+        idx: u32,
+        filename: &str,
+        len: u64,
+        source: &SourceId,
+        kind_raw: &str,
+        id: &str,
+    ) -> CachedFileView {
         CachedFileView {
             hash,
             idx: FileIdx::new(idx),
             filename: filename.to_string(),
             len: ByteLen::new(len).unwrap(),
             source: source.clone(),
+            content: content(kind_raw, id),
+            trackers: Vec::new(),
+            web_seeds: Vec::new(),
+            private: false,
         }
     }
 
@@ -1203,38 +1373,45 @@ mod tests {
         }
     }
 
+    fn label(raw: &str) -> SourceLabel {
+        SourceLabel {
+            id: source(raw),
+            name: format!("Addon {raw}"),
+        }
+    }
+
     type Fixture = (
         ContentRef,
         Vec<CachedFileView>,
-        Vec<(SourceId, Vec<StreamCandidate>)>,
+        Vec<(SourceLabel, Vec<StreamCandidate>)>,
     );
 
     #[rustfmt::skip]
     fn fixture() -> Fixture {
-        let (a, b) = (source("A"), source("B"));
+        let (a, b) = (label("A"), label("B"));
         let (h1, h2, h3) = (repeated("1"), repeated("2"), repeated("3"));
-        let mut s4 = candidate(&b, h3, FileChoice::LargestVideo, &["http://t4/a"], "S4");
+        let mut s4 = candidate(&b.id, h3, FileChoice::LargestVideo, &["http://t4/a"], "S4");
         s4.torrent.private = true;
         (
             content("series", "tt9:1:1"),
-            vec![cached_file(h1, 0, "e1.mkv", 100, &a), cached_file(h2, 5, "e2.mkv", 200, &b)],
+            vec![cached_file(h1, 0, "e1.mkv", 100, &a.id), cached_file(h2, 5, "e2.mkv", 200, &b.id)],
             vec![
-                (a.clone(), vec![candidate(&a, h1, FileChoice::Exact(FileIdx::new(0)), &["http://t1/a"], "S1"), candidate(&a, h3, FileChoice::LargestVideo, &["udp://t2:80"], "S2")]),
-                (b.clone(), vec![candidate(&b, h2, FileChoice::Exact(FileIdx::new(5)), &["http://t3/a"], "S3"), s4]),
+                (a.clone(), vec![candidate(&a.id, h1, FileChoice::Exact(FileIdx::new(0)), &["http://t1/a"], "S1"), candidate(&a.id, h3, FileChoice::LargestVideo, &["udp://t2:80"], "S2")]),
+                (b.clone(), vec![candidate(&b.id, h2, FileChoice::Exact(FileIdx::new(5)), &["http://t3/a"], "S3"), s4]),
             ],
         )
     }
 
     fn render(
         cached: &[CachedFileView],
-        per_source: Vec<(SourceId, Vec<StreamCandidate>)>,
+        per_source: Vec<(SourceLabel, Vec<StreamCandidate>)>,
     ) -> Vec<Offer> {
         present(&content("series", "tt9:1:1"), cached, per_source)
     }
 
     fn single(
         cached: &[CachedFileView],
-        per_source: Vec<(SourceId, Vec<StreamCandidate>)>,
+        per_source: Vec<(SourceLabel, Vec<StreamCandidate>)>,
     ) -> Offer {
         let mut offers = render(cached, per_source);
         assert_eq!(offers.len(), 1);
@@ -1260,24 +1437,45 @@ mod tests {
         assert!(present(&content("series", "tt9:1:1"), &[], vec![]).is_empty(), "PR6");
         let a = source("A");
         let h1 = repeated("1");
+        let h2 = repeated("2");
         let cached = vec![cached_file(h1, 0, "e1.mkv", 100, &a)];
-        let offers = render(&cached, vec![(a.clone(), vec![candidate(&a, h1, FileChoice::LargestVideo, &[], "S")])]);
+        let offers = render(&cached, vec![(label("A"), vec![candidate(&a, h1, FileChoice::LargestVideo, &[], "S")])]);
         assert_eq!((offers.len(), offers[1].freshness, offers[1].title.as_str()), (2, Freshness::Cached, "Local Cache ✓\nS"), "PR8");
-        let offers = render(&cached, vec![(a.clone(), vec![candidate(&a, h1, FileChoice::Exact(FileIdx::new(1)), &[], "S")])]);
+        let offers = render(&cached, vec![(label("A"), vec![candidate(&a, h1, FileChoice::Exact(FileIdx::new(1)), &[], "S")])]);
         assert_eq!((offers[1].freshness, offers[1].title.as_str()), (Freshness::Downloadable, "Local Cache ↓\nS"), "PR9");
         let twice = vec![cached_file(h1, 0, "e1.mkv", 100, &a), cached_file(h1, 1, "e2.mkv", 200, &a)];
         let offers = render(&twice, vec![]);
         assert_eq!((offers.len(), offers[0].description.as_str(), offers[1].description.as_str()), (2, "e1.mkv", "e2.mkv"), "PR10");
+        let mut stored = cached_file(h1, 0, "e1.mkv", 100, &a);
+        stored.trackers = vec![tracker("http://s/1")];
+        stored.web_seeds = vec![WebSeed::parse("https://s/w").unwrap()];
+        stored.private = true;
+        let offers = render(&[stored], vec![]);
+        assert_eq!((offers[0].link.torrent.trackers.clone(), offers[0].link.torrent.web_seeds.clone(), offers[0].link.torrent.private), (vec![tracker("http://s/1")], vec![WebSeed::parse("https://s/w").unwrap()], true), "D5");
+        let other = cached_at(h2, 5, "o.mkv", 50, &a, "movie", "tt7");
+        let only = [other.clone()];
+        let offers = render(&only, vec![(label("A"), vec![candidate(&a, h2, FileChoice::LargestVideo, &[], "S")])]);
+        assert_eq!((offers.len(), offers[0].freshness, offers[0].title.as_str()), (1, Freshness::Cached, "Local Cache ✓\nS"), "D6");
+        let offers = render(&[other], vec![(label("A"), vec![candidate(&a, h2, FileChoice::Exact(FileIdx::new(5)), &[], "S")])]);
+        assert_eq!(offers[0].freshness, Freshness::Cached, "D6");
         let mut binge = candidate(&a, h1, FileChoice::LargestVideo, &[], "S");
         binge.binge_group = Some("bg1".to_string());
-        assert_eq!(single(&[], vec![(a.clone(), vec![binge])]).hints.binge_group.as_deref(), Some("cache-local-bg1"), "PR12");
+        assert_eq!(single(&[], vec![(label("A"), vec![binge])]).hints.binge_group.as_deref(), Some("cache-local-bg1"), "PR12");
+        let mut blank = candidate(&a, h1, FileChoice::LargestVideo, &[], "S");
+        blank.binge_group = Some(String::new());
+        assert_eq!(single(&[], vec![(label("A"), vec![blank])]).hints.binge_group.as_deref(), Some("cache-local-Addon A"), "D7");
         let plain = candidate(&a, h1, FileChoice::LargestVideo, &[], "S");
-        assert_eq!(single(&[], vec![(a.clone(), vec![plain])]).hints.binge_group.as_deref(), Some("cache-local-A"), "PR13");
+        assert_eq!(single(&[], vec![(label("A"), vec![plain])]).hints.binge_group.as_deref(), Some("cache-local-Addon A"), "D8");
+        let mut bare = candidate(&a, h1, FileChoice::LargestVideo, &[], "S");
+        bare.label = String::new();
+        bare.description = String::new();
+        let offer = single(&[], vec![(label("A"), vec![bare])]);
+        assert_eq!((offer.title.as_str(), offer.description.as_str()), ("Local Cache ↓\nAddon A", "Addon A"), "D8");
         let mut rich = candidate(&a, h1, FileChoice::LargestVideo, &[], "S");
         rich.video_hash = Some("vh".to_string());
         rich.video_size = Some(7);
         rich.subtitles = Some(json!({ "en": "sub" }));
-        let offer = single(&[], vec![(a, vec![rich])]);
+        let offer = single(&[], vec![(label("A"), vec![rich])]);
         assert_eq!((offer.hints.video_hash.as_deref(), offer.hints.video_size, offer.subtitles), (Some("vh"), Some(7), Some(json!({ "en": "sub" }))), "PR14");
     }
 
@@ -1370,11 +1568,14 @@ mod tests {
             ("LE17", signed_value(json!({ "infoHash": h, "prefetchParentId": "tt1:1:1", "extra": 1 })), Want::Ok { choice: FileChoice::LargestVideo, trackers: &[] }),
             ("LE18", signed_value(json!({ "infoHash": h, "sources": [5, "tracker:http://t/1"] })), Want::Ok { choice: FileChoice::LargestVideo, trackers: &["http://t/1"] }),
             ("LE19", signed_value(json!({ "infoHash": h, "sources": ["dht:x"] })), Want::Ok { choice: FileChoice::LargestVideo, trackers: &[] }),
-            ("LE20", signed_value(json!({ "infoHash": h, "type": "Series" })), Want::Err(LinkError::BadTorrent)),
+            ("LE20", signed_value(json!({ "infoHash": h, "type": "Series" })), Want::Ok { choice: FileChoice::LargestVideo, trackers: &[] }),
             ("LE21", signed_json(json!({ "infoHash": h })), Want::Err(LinkError::BadTorrent)),
+            ("LE26", signed_value(json!({ "infoHash": h, "type": "ser\nies" })), Want::Err(LinkError::BadTorrent)),
             ("LE22", { let value = json!({ "infoHash": h, "type": "series", "id": "tt1:1:1" }); let payload = format!("{}==", b64(serde_json::to_vec(&value).unwrap().as_slice())); sign_segment(&payload) }, Want::Ok { choice: FileChoice::LargestVideo, trackers: &[] }),
-        ];
-        for (name, link, want) in cases {
+            ("LE23", signed_value(json!({ "infoHash": HB })), Want::Err(LinkError::BadTorrent)),
+            ("LE24", signed_json(json!({ "infoHash": h, "type": "series" })), Want::Err(LinkError::BadTorrent)),
+            ("LE25", signed_value(json!({ "infoHash": h, "sources": ["tracker:http://t/1", "tracker:http://t/1"] })), Want::Ok { choice: FileChoice::LargestVideo, trackers: &["http://t/1"] }),
+        ];        for (name, link, want) in cases {
             match (PlayDescriptor::decode(&link, &key()), want) {
                 (Err(actual), Want::Err(expected)) => assert_eq!(actual, expected, "{name}"),
                 (Ok(descriptor), Want::Ok { choice, trackers }) => {
@@ -1384,6 +1585,13 @@ mod tests {
                 (actual, _) => panic!("{name}: {actual:?}"),
             }
         }
+        let absent = PlayDescriptor::decode(&signed_json(json!({ "infoHash": h, "type": "series", "id": "tt1:1:1" })), &key()).unwrap();
+        assert!(!absent.torrent.private, "LE-private");
+        assert_eq!(absent.origin.source.as_str(), "", "LE-sourceId");
+        let explicit = PlayDescriptor::decode(&signed_value(json!({ "infoHash": h, "private": true })), &key()).unwrap();
+        assert!(explicit.torrent.private, "LE-private");
+        let seeds = PlayDescriptor::decode(&signed_value(json!({ "infoHash": h, "webSeeds": ["https://w/1", "https://w/1"] })), &key()).unwrap();
+        assert_eq!(seeds.torrent.web_seeds, vec![WebSeed::parse("https://w/1").unwrap()], "LE-webSeeds");
     }
 
     #[test]

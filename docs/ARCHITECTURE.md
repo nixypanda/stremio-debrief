@@ -291,7 +291,7 @@ pub const CACHED_MARK: &str = "✓";
 pub const DOWNLOAD_MARK: &str = "↓";
 pub const CACHE_BINGE_PREFIX: &str = "cache-local-";
 
-pub struct StremioType(String);                  // non-empty, [a-z]+ ; "movie", "series", "anime", …
+pub struct StremioType(String);                  // non-empty, no control characters; "movie", "series", "anime", "TV", …
 impl StremioType {
     pub fn parse(raw: &str) -> Option<Self>;
     pub fn as_str(&self) -> &str;
@@ -309,6 +309,7 @@ pub struct ContentRef { pub kind: StremioType, pub id: ContentId }
 
 pub struct SourceId(String);
 impl SourceId { pub fn new(raw: impl Into<String>) -> Self; pub fn as_str(&self) -> &str; }
+pub struct SourceLabel { pub id: SourceId, pub name: String }   // name = the display name
 
 pub struct ManifestUrl(Url);                     // http(s), path ends with /manifest.json
 impl ManifestUrl { pub fn parse(raw: &str) -> Result<Self, AddonUrlError>; pub fn as_url(&self) -> &Url; }
@@ -381,7 +382,7 @@ pub enum Freshness { Cached, Downloadable }
 pub struct Offer { pub link: PlayDescriptor, pub freshness: Freshness, pub title: String, pub description: String, pub hints: OfferHints, pub subtitles: Option<serde_json::Value> }
 
 /// Exact port of the Node ordering and merge rules (PARITY §3.2).
-pub fn present(content: &ContentRef, cached: &[CachedFileView], per_source: Vec<(SourceId, Vec<StreamCandidate>)>) -> Vec<Offer>;
+pub fn present(content: &ContentRef, cached: &[CachedFileView], per_source: Vec<(SourceLabel, Vec<StreamCandidate>)>) -> Vec<Offer>;
 
 /// Signed play link, wire-compatible with the Node app (PARITY §2.3).
 pub struct PlayDescriptor { pub torrent: TorrentRef, pub origin: Origin }
