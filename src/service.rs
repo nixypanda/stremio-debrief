@@ -1,0 +1,169 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::http::{HeaderMap, Method, StatusCode};
+use tokio::sync::{Mutex, Notify};
+
+use crate::addons::Addons;
+use crate::backend::{BackendError, DownloadBackend, Locator};
+use crate::config::Config;
+use crate::core::cache::TorrentEntry;
+use crate::core::prefetch::PrefetchState;
+use crate::core::stremio::{ContentRef, Offer, PlayDescriptor, StremioType};
+use crate::core::torrent::{ByteRange, ChosenFile, FileIdx, InfoHash};
+use crate::store::Store;
+
+pub struct Debrief<B: DownloadBackend> {
+    config: Config,
+    store: Store,
+    addons: Addons,
+    backend: B,
+    live: Mutex<LiveState>,
+    mutation: Mutex<()>,
+}
+
+struct LiveState {
+    readers: HashMap<InfoHash, u32>,
+    pending: HashMap<InfoHash, u32>,
+    ensures: HashMap<InfoHash, Arc<Notify>>,
+    evictions: HashMap<InfoHash, Arc<Notify>>,
+    prefetch_generation: u64,
+    prefetch: Option<PrefetchState>,
+}
+
+impl<B: DownloadBackend> Debrief<B> {
+    pub async fn start(
+        config: Config,
+        store: Store,
+        addons: Addons,
+        backend: B,
+    ) -> Result<Self, ServiceError> {
+        todo!()
+    }
+
+    pub async fn streams(&self, content: ContentRef) -> Result<Vec<Offer>, ServiceError> {
+        todo!()
+    }
+
+    pub async fn open(
+        &self,
+        descriptor: PlayDescriptor,
+        range: Option<&str>,
+        method: Method,
+    ) -> Result<PlayResponse, ServiceError> {
+        todo!()
+    }
+
+    pub async fn pause(&self, hash: InfoHash) -> Result<(), ServiceError> {
+        todo!()
+    }
+
+    pub async fn resume(&self, hash: InfoHash) -> Result<(), ServiceError> {
+        todo!()
+    }
+
+    pub async fn evict(&self, hash: InfoHash) -> Result<(), ServiceError> {
+        todo!()
+    }
+
+    pub async fn downloads(&self) -> Vec<DownloadItem> {
+        todo!()
+    }
+
+    pub async fn sources(&self) -> Vec<SourceInfo> {
+        todo!()
+    }
+}
+
+pub struct PlayResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: PlayBody,
+}
+
+pub enum PlayBody {
+    Empty,
+    Local {
+        path: PathBuf,
+        start: u64,
+        end: u64,
+    },
+    Backend {
+        locator: Locator,
+        chosen: ChosenFile,
+        range: ByteRange,
+    },
+}
+
+pub struct DownloadItem {
+    pub info_hash: InfoHash,
+    pub paused: bool,
+    pub filename: String,
+    pub status: DownloadStatus,
+    pub prefetch: bool,
+    pub bytes: u64,
+    pub downloaded: u64,
+    pub progress: f64,
+    pub peers: u32,
+    pub speed: u64,
+    pub path: PathBuf,
+    pub error: Option<String>,
+}
+
+pub enum DownloadStatus {
+    Paused,
+    Complete,
+    Metadata,
+    Verifying,
+    Downloading,
+    Error,
+}
+
+pub struct SourceInfo {
+    pub id: String,
+    pub name: String,
+    pub types: Vec<StremioType>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServiceError {
+    #[error("not found")]
+    NotFound,
+    #[error("invalid source")]
+    InvalidSource,
+    #[error("invalid torrent")]
+    InvalidTorrent,
+    #[error("unsafe path")]
+    UnsafePath,
+    #[error("missing video")]
+    MissingVideo,
+    #[error("invalid range")]
+    InvalidRange,
+    #[error("torrent paused")]
+    Paused,
+    #[error("torrent busy")]
+    Busy,
+    #[error("eviction busy")]
+    EvictBusy,
+    #[error("torrent stopped")]
+    Stopped,
+    #[error("metadata timeout")]
+    MetadataTimeout,
+    #[error("cache full")]
+    CacheFull,
+    #[error("no disk space")]
+    NoDisk,
+    #[error("info hash already present outside our category")]
+    ForeignTorrent,
+    #[error("{0}")]
+    Backend(String),
+    #[error("{0}")]
+    Addon(String),
+}
+
+impl From<BackendError> for ServiceError {
+    fn from(value: BackendError) -> Self {
+        Self::Backend(value.to_string())
+    }
+}
