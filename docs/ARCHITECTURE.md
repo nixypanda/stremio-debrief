@@ -209,7 +209,8 @@ impl TorrentLayout {
     pub fn choose(&self, c: &FileChoice) -> Result<ChosenFile, ChooseError>; // LargestVideo = largest of videos()
     pub fn single_video(&self) -> Option<&FileSpan>;          // prefetch rule: exactly one video
 }
-pub struct ChosenFile { pub idx: FileIdx, pub path: RelPath, pub len: ByteLen, pub media: MediaType, pub pieces: FilePieces }
+pub struct ChosenFile { pub idx: FileIdx, pub path: RelPath, pub media: MediaType, pub pieces: FilePieces }
+impl ChosenFile { pub fn len(&self) -> ByteLen; }  // the length lives in `pieces`
 
 pub struct MediaType(&'static str); // the one extension table (PARITY §3.4): mkv, mp4, m4v, avi, webm, mov, ts, m2ts, vtt, jpg, jpeg, png, mp3, zip (+ octet-stream)
 impl MediaType { pub fn from_path(path: &Path) -> Self; pub fn as_str(&self) -> &'static str; }
@@ -222,7 +223,7 @@ impl RangeRequest { pub fn parse(header: Option<&str>, len: ByteLen) -> Result<S
 
 /// The piece geometry of one file.
 pub struct FilePieces { piece_len: NonZeroU64, offset: u64, len: ByteLen }
-impl FilePieces { pub fn pieces_for(&self, r: ByteRange) -> RangeInclusive<u32>; }
+impl FilePieces { pub fn len(&self) -> ByteLen; pub fn pieces_for(&self, r: ByteRange) -> RangeInclusive<u32>; }
 
 pub struct PieceMap { geometry: FilePieces, have: Vec<bool> /* whole torrent */ }
 impl PieceMap {

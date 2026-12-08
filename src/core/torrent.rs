@@ -1,9 +1,11 @@
+use std::collections::HashSet;
 use std::fmt;
+use std::hash::Hash;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use data_encoding::BASE32_NOPAD;
+use data_encoding::{BASE32_NOPAD, HEXLOWER, HEXLOWER_PERMISSIVE};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use url::Url;
@@ -20,10 +22,7 @@ impl InfoHash {
 
 impl fmt::Display for InfoHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        f.write_str(&HEXLOWER.encode(&self.0))
     }
 }
 
@@ -32,25 +31,16 @@ impl FromStr for InfoHash {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let bytes = s.as_bytes();
-        if bytes.len() == 40 {
-            let mut hash = Vec::with_capacity(20);
-            for pair in bytes.as_chunks::<2>().0 {
-                let high = hex_value(pair[0]).ok_or(InvalidInfoHash)?;
-                let low = hex_value(pair[1]).ok_or(InvalidInfoHash)?;
-                hash.push(high << 4 | low);
-            }
-            let hash: [u8; 20] = hash.try_into().map_err(|_| InvalidInfoHash)?;
-            Ok(Self(hash))
+        let decoded = if bytes.len() == 40 {
+            HEXLOWER_PERMISSIVE.decode(bytes)
         } else if bytes.len() == 32 {
-            let upper = s.to_ascii_uppercase();
-            let decoded = BASE32_NOPAD
-                .decode(upper.as_bytes())
-                .map_err(|_| InvalidInfoHash)?;
-            let hash: [u8; 20] = decoded.try_into().map_err(|_| InvalidInfoHash)?;
-            Ok(Self(hash))
+            BASE32_NOPAD.decode(s.to_ascii_uppercase().as_bytes())
         } else {
-            Err(InvalidInfoHash)
+            return Err(InvalidInfoHash);
         }
+        .map_err(|_| InvalidInfoHash)?;
+        let hash: [u8; 20] = decoded.try_into().map_err(|_| InvalidInfoHash)?;
+        Ok(Self(hash))
     }
 }
 
@@ -77,11 +67,18 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn sha1_bytes(bytes: &[u8]) -> [u8; 20] {
-    let digest = Sha1::digest(bytes);
-    let mut hash = [0u8; 20];
-    hash.copy_from_slice(&digest);
-    hash
+fn unique<T, K>(items: impl IntoIterator<Item = T>, key: impl Fn(&T) -> K) -> Vec<T>
+where
+    K: Eq + Hash,
+{
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        if seen.insert(key(&item)) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -153,16 +150,16 @@ pub struct TorrentRef {
 
 impl TorrentRef {
     pub fn merge_peers(&mut self, other: &TorrentRef) {
-        for tracker in &other.trackers {
-            if !self.trackers.contains(tracker) {
-                self.trackers.push(tracker.clone());
-            }
-        }
-        for web_seed in &other.web_seeds {
-            if !self.web_seeds.contains(web_seed) {
-                self.web_seeds.push(web_seed.clone());
-            }
-        }
+        let trackers = unique(
+            self.trackers.iter().chain(&other.trackers).cloned(),
+            |tracker| tracker.clone(),
+        );
+        self.trackers = trackers;
+        let web_seeds = unique(
+            self.web_seeds.iter().chain(&other.web_seeds).cloned(),
+            |web_seed| web_seed.clone(),
+        );
+        self.web_seeds = web_seeds;
         self.private |= other.private;
     }
 }
@@ -293,7 +290,6 @@ impl TorrentLayout {
         Ok(ChosenFile {
             idx: span.idx,
             path: span.path.clone(),
-            len,
             media: MediaType::from_path(span.path.as_path()),
             pieces: FilePieces {
                 piece_len: self.piece_len,
@@ -314,6 +310,91 @@ fn file_name(path: &Path) -> Option<&str> {
     path.file_name().and_then(|name| name.to_str())
 }
 
+struct MediaEntry {
+    extension: &'static str,
+    media: &'static str,
+    video: bool,
+}
+
+const MEDIA_TABLE: &[MediaEntry] = &[
+    MediaEntry {
+        extension: "mkv",
+        media: "video/x-matroska",
+        video: true,
+    },
+    MediaEntry {
+        extension: "mp4",
+        media: "video/mp4",
+        video: true,
+    },
+    MediaEntry {
+        extension: "m4v",
+        media: "video/x-m4v",
+        video: true,
+    },
+    MediaEntry {
+        extension: "avi",
+        media: "video/x-msvideo",
+        video: true,
+    },
+    MediaEntry {
+        extension: "webm",
+        media: "video/webm",
+        video: true,
+    },
+    MediaEntry {
+        extension: "mov",
+        media: "video/quicktime",
+        video: true,
+    },
+    MediaEntry {
+        extension: "ts",
+        media: "video/mp2t",
+        video: true,
+    },
+    MediaEntry {
+        extension: "m2ts",
+        media: "video/mp2t",
+        video: true,
+    },
+    MediaEntry {
+        extension: "vtt",
+        media: "text/vtt",
+        video: false,
+    },
+    MediaEntry {
+        extension: "jpg",
+        media: "image/jpeg",
+        video: false,
+    },
+    MediaEntry {
+        extension: "jpeg",
+        media: "image/jpeg",
+        video: false,
+    },
+    MediaEntry {
+        extension: "png",
+        media: "image/png",
+        video: false,
+    },
+    MediaEntry {
+        extension: "mp3",
+        media: "audio/mpeg",
+        video: false,
+    },
+    MediaEntry {
+        extension: "zip",
+        media: "application/zip",
+        video: false,
+    },
+];
+
+fn media_entry(extension: &str) -> Option<&'static MediaEntry> {
+    MEDIA_TABLE
+        .iter()
+        .find(|entry| entry.extension == extension)
+}
+
 fn is_video(path: &Path) -> bool {
     let Some(name) = file_name(path) else {
         return false;
@@ -322,10 +403,7 @@ fn is_video(path: &Path) -> bool {
     let Some((_, extension)) = lower.rsplit_once('.') else {
         return false;
     };
-    matches!(
-        extension,
-        "mkv" | "mp4" | "m4v" | "avi" | "webm" | "mov" | "ts" | "m2ts"
-    )
+    media_entry(extension).is_some_and(|entry| entry.video)
 }
 
 fn is_ascii_word(c: Option<char>) -> bool {
@@ -358,9 +436,14 @@ fn is_sample(path: &Path) -> bool {
 pub struct ChosenFile {
     pub idx: FileIdx,
     pub path: RelPath,
-    pub len: ByteLen,
     pub media: MediaType,
     pub pieces: FilePieces,
+}
+
+impl ChosenFile {
+    pub fn len(&self) -> ByteLen {
+        self.pieces.len()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -372,23 +455,13 @@ impl MediaType {
             .extension()
             .and_then(|value| value.to_str())
             .map(|value| value.to_ascii_lowercase());
-        Self(match extension.as_deref() {
-            Some("mkv") => "video/x-matroska",
-            Some("mp4") => "video/mp4",
-            Some("m4v") => "video/x-m4v",
-            Some("avi") => "video/x-msvideo",
-            Some("webm") => "video/webm",
-            Some("mov") => "video/quicktime",
-            Some("ts") => "video/mp2t",
-            Some("m2ts") => "video/mp2t",
-            Some("vtt") => "text/vtt",
-            Some("jpg") => "image/jpeg",
-            Some("jpeg") => "image/jpeg",
-            Some("png") => "image/png",
-            Some("mp3") => "audio/mpeg",
-            Some("zip") => "application/zip",
-            _ => "application/octet-stream",
-        })
+        Self(
+            extension
+                .as_deref()
+                .and_then(media_entry)
+                .map(|entry| entry.media)
+                .unwrap_or("application/octet-stream"),
+        )
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -465,6 +538,10 @@ pub struct FilePieces {
 }
 
 impl FilePieces {
+    pub fn len(&self) -> ByteLen {
+        self.len
+    }
+
     pub fn pieces_for(&self, r: ByteRange) -> std::ops::RangeInclusive<u32> {
         let piece_len = u128::from(self.piece_len.get());
         let first = (u128::from(self.offset) + u128::from(r.start)) / piece_len;
@@ -776,17 +853,11 @@ fn torrent_trackers(top: &[(Vec<u8>, BNode<'_>)]) -> Result<Vec<Tracker>, Torren
             }
         }
     }
-    let mut unique: Vec<String> = Vec::new();
-    for bytes in raw {
-        let value = text(bytes);
-        if !unique.contains(&value) {
-            unique.push(value);
-        }
-    }
-    Ok(unique
-        .iter()
-        .filter_map(|value| Tracker::parse(value))
-        .collect())
+    Ok(unique(
+        raw.into_iter()
+            .filter_map(|bytes| Tracker::parse(&text(bytes))),
+        |tracker| tracker.clone(),
+    ))
 }
 
 fn torrent_web_seeds(top: &[(Vec<u8>, BNode<'_>)]) -> Vec<WebSeed> {
@@ -806,17 +877,11 @@ fn torrent_web_seeds(top: &[(Vec<u8>, BNode<'_>)]) -> Vec<WebSeed> {
         }
         _ => {}
     }
-    let mut unique: Vec<String> = Vec::new();
-    for bytes in raw {
-        let value = text(bytes);
-        if !unique.contains(&value) {
-            unique.push(value);
-        }
-    }
-    unique
-        .iter()
-        .filter_map(|value| WebSeed::parse(value))
-        .collect()
+    unique(
+        raw.into_iter()
+            .filter_map(|bytes| WebSeed::parse(&text(bytes))),
+        |web_seed| web_seed.clone(),
+    )
 }
 
 pub fn parse_torrent_file(bytes: &[u8]) -> Result<MetaInfo, TorrentFileError> {
@@ -827,7 +892,7 @@ pub fn parse_torrent_file(bytes: &[u8]) -> Result<MetaInfo, TorrentFileError> {
     let raw_info = bytes
         .get(info_node.start..info_node.end)
         .ok_or(TorrentFileError::MissingInfo)?;
-    let hash = InfoHash(sha1_bytes(raw_info));
+    let hash = InfoHash(Sha1::digest(raw_info).into());
     let name_node = match entry(info, b"name.utf-8") {
         Some(node) if node.truthy() => node,
         _ => entry(info, b"name").ok_or(TorrentFileError::InvalidLayout)?,
@@ -977,28 +1042,20 @@ pub fn parse_magnet(uri: &str) -> Result<TorrentRefParts, MagnetError> {
         }
     }
     let hash = magnet_hash(&xts)?;
-    let mut unique_trackers: Vec<String> = Vec::new();
-    for tracker in trackers {
-        if !unique_trackers.contains(&tracker) {
-            unique_trackers.push(tracker);
-        }
-    }
-    let trackers = unique_trackers
-        .iter()
-        .filter_map(|value| Tracker::parse(value))
-        .collect();
+    let trackers = unique(
+        trackers
+            .into_iter()
+            .filter_map(|value| Tracker::parse(&value)),
+        |tracker| tracker.clone(),
+    );
     let mut raw_seeds = sources;
     raw_seeds.extend(seeds);
-    let mut unique_seeds: Vec<String> = Vec::new();
-    for seed in raw_seeds {
-        if !unique_seeds.contains(&seed) {
-            unique_seeds.push(seed);
-        }
-    }
-    let web_seeds = unique_seeds
-        .iter()
-        .filter_map(|value| WebSeed::parse(value))
-        .collect();
+    let web_seeds = unique(
+        raw_seeds
+            .into_iter()
+            .filter_map(|value| WebSeed::parse(&value)),
+        |web_seed| web_seed.clone(),
+    );
     Ok(TorrentRefParts {
         hash,
         trackers,
@@ -1016,8 +1073,6 @@ pub enum LayoutError {
     Empty,
     #[error("torrent layout too large")]
     TooLarge,
-    #[error("unsafe path")]
-    UnsafePath,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1095,7 +1150,7 @@ mod tests {
         RelPath::parse(raw).unwrap()
     }
 
-    fn file_pieces(piece_len: u64, offset: u64, len: u64) -> FilePieces {
+    fn geometry(piece_len: u64, offset: u64, len: u64) -> FilePieces {
         FilePieces {
             piece_len: NonZeroU64::new(piece_len).unwrap(),
             offset,
@@ -1103,40 +1158,42 @@ mod tests {
         }
     }
 
+    fn layout(files: Vec<(&str, u64)>) -> TorrentLayout {
+        TorrentLayout::new(
+            16384,
+            files
+                .into_iter()
+                .map(|(name, len)| (path(name), len))
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    fn spans(layout: &TorrentLayout) -> Vec<(&str, u64, u64)> {
+        let mut out = Vec::new();
+        let mut index = 0u32;
+        while let Some(file) = layout.file(FileIdx::new(index)) {
+            out.push((file.path.as_path().to_str().unwrap(), file.len, file.offset));
+            index += 1;
+        }
+        out
+    }
+
     #[test]
     fn s_range_table() {
+        #[rustfmt::skip]
         let cases: &[(Option<&str>, u64, Option<RangeRequest>)] = &[
             (None, 100, Some(RangeRequest::Whole(range(0, 99)))),
             (Some(""), 100, Some(RangeRequest::Whole(range(0, 99)))),
             (Some(" "), 100, None),
-            (
-                Some("bytes=0-0"),
-                100,
-                Some(RangeRequest::Partial(range(0, 0))),
-            ),
-            (
-                Some("bytes=0-"),
-                100,
-                Some(RangeRequest::Partial(range(0, 99))),
-            ),
-            (
-                Some("bytes=-5"),
-                100,
-                Some(RangeRequest::Partial(range(95, 99))),
-            ),
-            (
-                Some("bytes=95-200"),
-                100,
-                Some(RangeRequest::Partial(range(95, 99))),
-            ),
+            (Some("bytes=0-0"), 100, Some(RangeRequest::Partial(range(0, 0)))),
+            (Some("bytes=0-"), 100, Some(RangeRequest::Partial(range(0, 99)))),
+            (Some("bytes=-5"), 100, Some(RangeRequest::Partial(range(95, 99)))),
+            (Some("bytes=95-200"), 100, Some(RangeRequest::Partial(range(95, 99)))),
             (Some("bytes=100-"), 100, None),
             (Some("bytes=-0"), 100, None),
             (Some("bytes=-"), 100, None),
-            (
-                Some("bytes=-101"),
-                100,
-                Some(RangeRequest::Partial(range(0, 99))),
-            ),
+            (Some("bytes=-101"), 100, Some(RangeRequest::Partial(range(0, 99)))),
             (Some("bytes=10-1"), 100, None),
             (Some("bytes=0-1,2-3"), 100, None),
             (Some("invalid"), 100, None),
@@ -1144,65 +1201,33 @@ mod tests {
             (Some("bytes=0 -1"), 100, None),
             (Some("bytes=0-1 "), 100, None),
             (Some("bytes=0-1\n"), 100, None),
-            (
-                Some("bytes=00-01"),
-                100,
-                Some(RangeRequest::Partial(range(0, 1))),
-            ),
-            (
-                Some("bytes=000-000"),
-                100,
-                Some(RangeRequest::Partial(range(0, 0))),
-            ),
-            (
-                Some("bytes=99-99"),
-                100,
-                Some(RangeRequest::Partial(range(99, 99))),
-            ),
-            (
-                Some("bytes=99-"),
-                100,
-                Some(RangeRequest::Partial(range(99, 99))),
-            ),
-            (
-                Some("bytes=0-18446744073709551615"),
-                100,
-                Some(RangeRequest::Partial(range(0, 99))),
-            ),
-            (
-                Some("bytes=0-9007199254740992"),
-                100,
-                Some(RangeRequest::Partial(range(0, 99))),
-            ),
+            (Some("bytes=00-01"), 100, Some(RangeRequest::Partial(range(0, 1)))),
+            (Some("bytes=000-000"), 100, Some(RangeRequest::Partial(range(0, 0)))),
+            (Some("bytes=99-99"), 100, Some(RangeRequest::Partial(range(99, 99)))),
+            (Some("bytes=99-"), 100, Some(RangeRequest::Partial(range(99, 99)))),
+            (Some("bytes=0-18446744073709551615"), 100, Some(RangeRequest::Partial(range(0, 99)))),
+            (Some("bytes=0-9007199254740992"), 100, Some(RangeRequest::Partial(range(0, 99)))),
             (Some("bytes=9007199254740992-"), 100, None),
-            (Some("bytes=9007199254740991-"), 100, None),
-            (
-                Some("bytes=-999999999999999999999999"),
-                100,
-                Some(RangeRequest::Partial(range(0, 99))),
-            ),
+            (Some("bytes=-999999999999999999999999"), 100, Some(RangeRequest::Partial(range(0, 99)))),
             (Some("bytes=999999999999999999999999-"), 100, None),
-            (
-                Some("bytes=0-0"),
-                1,
-                Some(RangeRequest::Partial(range(0, 0))),
-            ),
-            (
-                Some("bytes=-2"),
-                1,
-                Some(RangeRequest::Partial(range(0, 0))),
-            ),
+            (Some("bytes=0-0"), 1, Some(RangeRequest::Partial(range(0, 0)))),
+            (Some("bytes=-2"), 1, Some(RangeRequest::Partial(range(0, 0)))),
             (Some("bytes=1-"), 1, None),
             (Some("bytes=+0-1"), 100, None),
         ];
         for (index, (header, len, expected)) in cases.iter().enumerate() {
-            let actual = RangeRequest::parse(*header, byte_len(*len));
-            assert_eq!(actual.ok(), *expected, "row {}", index + 1);
+            assert_eq!(
+                RangeRequest::parse(*header, byte_len(*len)).ok(),
+                *expected,
+                "row {}",
+                index + 1
+            );
         }
     }
 
     #[test]
     fn s_file_pieces_table() {
+        #[rustfmt::skip]
         let cases: &[(u64, u64, u64, u64, u64, u32, u32)] = &[
             (16384, 0, 100, 0, 99, 0, 0),
             (16384, 0, 16384, 0, 16383, 0, 0),
@@ -1218,9 +1243,8 @@ mod tests {
             (16384, 0, 100, 99, 99, 0, 0),
         ];
         for (index, (piece_len, offset, len, start, end, first, last)) in cases.iter().enumerate() {
-            let geometry = file_pieces(*piece_len, *offset, *len);
-            let pieces = geometry.pieces_for(range(*start, *end));
-            assert_eq!(pieces, *first..=*last, "row {}", index + 1);
+            let pieces = geometry(*piece_len, *offset, *len).pieces_for(range(*start, *end));
+            assert_eq!(pieces, *first..=*last, "row F{}", index + 1);
         }
     }
 
@@ -1228,18 +1252,21 @@ mod tests {
 
     #[test]
     fn s_piece_map_table() {
-        let cases: &[(u64, u64, u64, usize, bool)] = &[
+        #[rustfmt::skip]
+        let geometry_rows: &[(u64, u64, u64, usize, bool)] = &[
             (10, 0, 25, 2, false),
             (10, 0, 25, 3, true),
             (10, 0, 25, 8, true),
             (10, 5, 20, 3, true),
         ];
-        for (index, (piece_len, offset, len, have_len, expected)) in cases.iter().enumerate() {
-            let geometry = file_pieces(*piece_len, *offset, *len);
-            let map = PieceMap::new(geometry, vec![true; *have_len]);
+        for (index, (piece_len, offset, len, have_len, expected)) in
+            geometry_rows.iter().enumerate()
+        {
+            let map = PieceMap::new(geometry(*piece_len, *offset, *len), vec![true; *have_len]);
             assert_eq!(map.is_ok(), *expected, "row M{}", index + 1);
         }
-        let cases: &[PieceMapRow<'_>] = &[
+        #[rustfmt::skip]
+        let rows: &[PieceMapRow<'_>] = &[
             (10, 0, 25, &[true, false, true], 0, 24, 10),
             (10, 0, 25, &[true, false, true], 5, 24, 5),
             (10, 0, 25, &[true, false, true], 10, 24, 0),
@@ -1252,12 +1279,11 @@ mod tests {
             (10, 5, 20, &[true, true, false], 5, 19, 10),
             (10, 5, 20, &[true, false, true], 0, 19, 5),
             (10, 5, 20, &[true, true, true], 15, 19, 5),
+            (10, 0, 25, &[true, true, true, true, true, true], 0, 100, 25),
         ];
-        for (index, (piece_len, offset, len, have, start, end, expected)) in
-            cases.iter().enumerate()
+        for (index, (piece_len, offset, len, have, start, end, expected)) in rows.iter().enumerate()
         {
-            let geometry = file_pieces(*piece_len, *offset, *len);
-            let map = PieceMap::new(geometry, have.to_vec()).unwrap();
+            let map = PieceMap::new(geometry(*piece_len, *offset, *len), have.to_vec()).unwrap();
             assert_eq!(
                 map.readable_from(*start, *end),
                 *expected,
@@ -1281,7 +1307,7 @@ mod tests {
         ) {
             let start = start_seed % len;
             let end = start + end_seed % (len - start);
-            let geometry = file_pieces(piece_len, offset, len);
+            let geometry = geometry(piece_len, offset, len);
             let pieces = geometry.pieces_for(range(start, end));
             prop_assert_eq!(*pieces.start(), ((offset + start) / piece_len) as u32);
             prop_assert_eq!(*pieces.end(), ((offset + end) / piece_len) as u32);
@@ -1292,14 +1318,14 @@ mod tests {
             }
             let covered = ((offset + len - 1) / piece_len) as usize + 1 + extra;
             let have: Vec<bool> = (0..covered).map(|i| (i * 7 + 3) % 5 != 0).collect();
-            let map = PieceMap::new(geometry, have.clone()).unwrap();
-            let available = map.readable_from(start, end);
-            prop_assert!(available <= end - start + 1);
-            prop_assert!(available <= len - start);
             let first_available = have
                 .get(((offset + start) / piece_len) as usize)
                 .copied()
                 .unwrap_or(false);
+            let map = PieceMap::new(geometry, have).unwrap();
+            let available = map.readable_from(start, end);
+            prop_assert!(available <= end - start + 1);
+            prop_assert!(available <= len - start);
             prop_assert_eq!(available > 0, first_available);
             let all = PieceMap::new(geometry, vec![true; covered]).unwrap();
             prop_assert_eq!(all.readable_from(start, end), end - start + 1);
@@ -1308,6 +1334,7 @@ mod tests {
 
     #[test]
     fn s_rel_path_table() {
+        #[rustfmt::skip]
         let cases: &[(&str, Result<&str, RelPathError>)] = &[
             ("movie.mp4", Ok("movie.mp4")),
             ("dir/movie.mp4", Ok("dir/movie.mp4")),
@@ -1342,31 +1369,13 @@ mod tests {
 
     #[test]
     fn s_layout_table() {
-        let layout = TorrentLayout::new(
-            16384,
-            vec![(path("a"), 10), (path("b"), 20), (path("c"), 5)],
-        )
-        .unwrap();
         assert_eq!(
-            (0..3)
-                .map(|index| {
-                    let file = layout.file(FileIdx::new(index)).unwrap();
-                    (file.len, file.offset)
-                })
-                .collect::<Vec<_>>(),
-            vec![(10, 0), (20, 10), (5, 30)]
+            spans(&layout(vec![("a", 10), ("b", 20), ("c", 5)])),
+            vec![("a", 10, 0), ("b", 20, 10), ("c", 5, 30)]
         );
-        let layout =
-            TorrentLayout::new(16384, vec![(path("a"), 10), (path("b"), 0), (path("c"), 5)])
-                .unwrap();
         assert_eq!(
-            (0..3)
-                .map(|index| {
-                    let file = layout.file(FileIdx::new(index)).unwrap();
-                    (file.len, file.offset)
-                })
-                .collect::<Vec<_>>(),
-            vec![(10, 0), (0, 10), (5, 10)]
+            spans(&layout(vec![("a", 10), ("b", 0), ("c", 5)])),
+            vec![("a", 10, 0), ("b", 0, 10), ("c", 5, 10)]
         );
         assert!(matches!(
             TorrentLayout::new(16384, vec![]),
@@ -1380,88 +1389,102 @@ mod tests {
             TorrentLayout::new(16384, vec![(path("a"), u64::MAX), (path("b"), 1)]),
             Err(LayoutError::TooLarge)
         ));
-        let layout = TorrentLayout::new(1, vec![(path("a"), 1)]).unwrap();
-        assert_eq!(layout.file(FileIdx::new(0)).unwrap().offset, 0);
+        let boundary = u64::from(u32::MAX) + 1;
+        assert_eq!(
+            spans(&TorrentLayout::new(1, vec![(path("a"), boundary)]).unwrap()),
+            vec![("a", boundary, 0)]
+        );
+        assert!(matches!(
+            TorrentLayout::new(1, vec![(path("a"), boundary + 1)]),
+            Err(LayoutError::TooLarge)
+        ));
     }
 
     #[test]
     fn s_choose_table() {
-        let layout = TorrentLayout::new(
-            16384,
-            vec![
-                (path("a.txt"), 100),
-                (path("b.mp4"), 200),
-                (path("sample.mp4"), 500),
-                (path("c.mkv"), 200),
-                (path("d.MP4"), 0),
-            ],
-        )
-        .unwrap();
-        let chosen = layout.choose(&FileChoice::LargestVideo).unwrap();
-        assert_eq!(chosen.idx, FileIdx::new(1));
-        assert_eq!(chosen.path.as_path(), Path::new("b.mp4"));
-        assert_eq!(chosen.len.get(), 200);
-        assert_eq!(chosen.media.as_str(), "video/mp4");
-        let chosen = layout.choose(&FileChoice::Exact(FileIdx::new(0))).unwrap();
+        let multi = layout(vec![
+            ("a.txt", 100),
+            ("b.mp4", 200),
+            ("sample.mp4", 500),
+            ("c.mkv", 200),
+            ("d.MP4", 0),
+        ]);
+        let chosen = multi.choose(&FileChoice::LargestVideo).unwrap();
+        assert_eq!(
+            (
+                chosen.idx,
+                chosen.path.as_path(),
+                chosen.len().get(),
+                chosen.media.as_str()
+            ),
+            (FileIdx::new(1), Path::new("b.mp4"), 200, "video/mp4")
+        );
+        let chosen = multi.choose(&FileChoice::Exact(FileIdx::new(0))).unwrap();
         assert_eq!(chosen.idx, FileIdx::new(0));
         assert_eq!(chosen.media.as_str(), "application/octet-stream");
-        let chosen = layout.choose(&FileChoice::Exact(FileIdx::new(2))).unwrap();
-        assert_eq!(chosen.idx, FileIdx::new(2));
-        assert!(matches!(
-            layout.choose(&FileChoice::Exact(FileIdx::new(4))),
-            Err(ChooseError::NoVideo)
-        ));
-        assert!(matches!(
-            layout.choose(&FileChoice::Exact(FileIdx::new(9))),
-            Err(ChooseError::UnknownFile)
-        ));
-        let text_only = TorrentLayout::new(16384, vec![(path("x.txt"), 10)]).unwrap();
-        assert!(matches!(
-            text_only.choose(&FileChoice::LargestVideo),
-            Err(ChooseError::NoVideo)
-        ));
-        let sample_only = TorrentLayout::new(16384, vec![(path("sample.mp4"), 10)]).unwrap();
-        assert!(matches!(
-            sample_only.choose(&FileChoice::LargestVideo),
-            Err(ChooseError::NoVideo)
-        ));
-        let tie =
-            TorrentLayout::new(16384, vec![(path("s.mp4"), 10), (path("t.mp4"), 10)]).unwrap();
         assert_eq!(
-            tie.choose(&FileChoice::LargestVideo).unwrap().idx,
-            FileIdx::new(0)
-        );
-        let case = TorrentLayout::new(
-            16384,
-            vec![(path("SAMPLE.MKV"), 10), (path("movie.mkv"), 5)],
-        )
-        .unwrap();
-        assert_eq!(
-            case.choose(&FileChoice::LargestVideo).unwrap().idx,
-            FileIdx::new(1)
-        );
-        let boundaries = TorrentLayout::new(
-            16384,
-            vec![(path("movie_sample.mkv"), 10), (path("_sample.mkv"), 5)],
-        )
-        .unwrap();
-        assert_eq!(
-            boundaries.choose(&FileChoice::LargestVideo).unwrap().idx,
-            FileIdx::new(0)
-        );
-        let boundaries = TorrentLayout::new(
-            16384,
-            vec![
-                (path("movie_sample.mkv"), 10),
-                (path("_sample.mkv"), 5),
-                (path("x_sample_y.mkv"), 20),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            boundaries.choose(&FileChoice::LargestVideo).unwrap().idx,
+            multi
+                .choose(&FileChoice::Exact(FileIdx::new(2)))
+                .unwrap()
+                .idx,
             FileIdx::new(2)
         );
+        assert!(matches!(
+            multi.choose(&FileChoice::Exact(FileIdx::new(4))),
+            Err(ChooseError::NoVideo)
+        ));
+        assert!(matches!(
+            multi.choose(&FileChoice::Exact(FileIdx::new(9))),
+            Err(ChooseError::UnknownFile)
+        ));
+        assert!(matches!(
+            layout(vec![("x.txt", 10)]).choose(&FileChoice::LargestVideo),
+            Err(ChooseError::NoVideo)
+        ));
+        assert!(matches!(
+            layout(vec![("sample.mp4", 10)]).choose(&FileChoice::LargestVideo),
+            Err(ChooseError::NoVideo)
+        ));
+        assert_eq!(
+            layout(vec![("s.mp4", 10), ("t.mp4", 10)])
+                .choose(&FileChoice::LargestVideo)
+                .unwrap()
+                .idx,
+            FileIdx::new(0)
+        );
+        assert_eq!(
+            layout(vec![("SAMPLE.MKV", 10), ("movie.mkv", 5)])
+                .choose(&FileChoice::LargestVideo)
+                .unwrap()
+                .idx,
+            FileIdx::new(1)
+        );
+        assert_eq!(
+            layout(vec![("movie_sample.mkv", 10), ("_sample.mkv", 5)])
+                .choose(&FileChoice::LargestVideo)
+                .unwrap()
+                .idx,
+            FileIdx::new(0)
+        );
+        assert_eq!(
+            layout(vec![
+                ("movie_sample.mkv", 10),
+                ("_sample.mkv", 5),
+                ("x_sample_y.mkv", 20)
+            ])
+            .choose(&FileChoice::LargestVideo)
+            .unwrap()
+            .idx,
+            FileIdx::new(2)
+        );
+        assert_eq!(
+            layout(vec![("other.mp4", 10), ("sampleé.mp4", 20)])
+                .choose(&FileChoice::LargestVideo)
+                .unwrap()
+                .idx,
+            FileIdx::new(0)
+        );
+        #[rustfmt::skip]
         let media_cases: &[(&str, &str)] = &[
             ("movie.mkv", "video/x-matroska"),
             ("movie.MP4", "video/mp4"),
@@ -1478,10 +1501,11 @@ mod tests {
             ("movie.", "application/octet-stream"),
             ("dir.mp4/movie", "application/octet-stream"),
         ];
-        for (name, expected) in media_cases {
-            let layout = TorrentLayout::new(16384, vec![(path(name), 10)]).unwrap();
-            let chosen = layout.choose(&FileChoice::Exact(FileIdx::new(0))).unwrap();
-            assert_eq!(chosen.media.as_str(), *expected, "{name}");
+        for &(name, expected) in media_cases {
+            let chosen = layout(vec![(name, 10)])
+                .choose(&FileChoice::Exact(FileIdx::new(0)))
+                .unwrap();
+            assert_eq!(chosen.media.as_str(), expected, "{name}");
         }
     }
 
@@ -1489,6 +1513,7 @@ mod tests {
 
     #[test]
     fn s_single_video_table() {
+        #[rustfmt::skip]
         let cases: &[SingleVideoRow<'_>] = &[
             (&[("a.mp4", 1)], Some(0)),
             (&[("a.mp4", 1), ("b.mkv", 2)], None),
@@ -1496,15 +1521,14 @@ mod tests {
             (&[("movie.mp4", 1), ("sample.mp4", 2)], Some(0)),
             (&[("movie.mp4", 0)], Some(0)),
             (&[("x-sample-y.mp4", 1)], None),
+            (&[("movie.m2ts", 1)], Some(0)),
+            (&[("a.b.mp4", 1)], Some(0)),
         ];
         for (index, (files, expected)) in cases.iter().enumerate() {
-            let layout = TorrentLayout::new(
-                16384,
-                files.iter().map(|(name, len)| (path(name), *len)).collect(),
-            )
-            .unwrap();
             assert_eq!(
-                layout.single_video().map(|file| file.idx.get()),
+                layout(files.to_vec())
+                    .single_video()
+                    .map(|file| file.idx.get()),
                 *expected,
                 "row V{}",
                 index + 1
@@ -1563,15 +1587,11 @@ mod tests {
                 tracker("http://a/1")
             ]
         );
-        let mut empty = torrent_ref(&[], &[], false, "e.mkv");
-        empty.merge_peers(&b);
-        assert_eq!(empty.trackers, b.trackers);
-        assert_eq!(empty.web_seeds, b.web_seeds);
-        assert!(empty.private);
+        assert!(reversed.private);
     }
 
     #[derive(Debug)]
-    enum MagnetExpectation {
+    enum Magnet {
         Ok {
             hash: InfoHash,
             trackers: Vec<Tracker>,
@@ -1580,165 +1600,57 @@ mod tests {
         },
         Missing,
         InvalidHash,
-        BadEncoding,
+        Percent,
+    }
+
+    fn magnet_ok(hash: InfoHash) -> Magnet {
+        Magnet::Ok {
+            hash,
+            trackers: vec![],
+            seeds: vec![],
+            hint: None,
+        }
     }
 
     #[test]
     fn s_magnet_table() {
         let h = hash(HEX);
         let other = hash("ffffffffffffffffffffffffffffffffffffffff");
-        let ok = |hash: InfoHash,
-                  trackers: Vec<Tracker>,
-                  seeds: Vec<WebSeed>,
-                  hint: Option<&'static str>| MagnetExpectation::Ok {
-            hash,
-            trackers,
-            seeds,
-            hint,
-        };
-        let cases: Vec<(String, MagnetExpectation)> = vec![
-            (
-                format!("magnet:?xt=urn:btih:{HEX}"),
-                ok(h, vec![], vec![], None),
-            ),
-            (
-                format!("magnet:?xt=urn:btih:{}", HEX.to_ascii_uppercase()),
-                ok(h, vec![], vec![], None),
-            ),
-            (
-                format!("magnet:?xt=urn:btih:{BASE32}"),
-                ok(h, vec![], vec![], None),
-            ),
-            (
-                format!("magnet:?xt=urn:btih:{}", BASE32.to_ascii_lowercase()),
-                ok(h, vec![], vec![], None),
-            ),
-            (
-                format!(
-                    "magnet:?xt=urn:btih:{HEX}&tr=http%3A%2F%2Fa.example%2Fann&tr=udp%3A%2F%2Fb.example%3A80"
-                ),
-                ok(
-                    h,
-                    vec![
-                        tracker("http://a.example/ann"),
-                        tracker("udp://b.example:80"),
-                    ],
-                    vec![],
-                    None,
-                ),
-            ),
-            (
-                format!(
-                    "magnet:?xt=urn:btih:{HEX}&tr=http%3A%2F%2Fa.example%2Fann&tr=http%3A%2F%2Fa.example%2Fann"
-                ),
-                ok(h, vec![tracker("http://a.example/ann")], vec![], None),
-            ),
-            (
-                format!(
-                    "magnet:?xt=urn:btih:{HEX}&ws=https%3A%2F%2Fw.example%2Ff&ws=https%3A%2F%2Fw.example%2Ff"
-                ),
-                ok(h, vec![], vec![seed("https://w.example/f")], None),
-            ),
-            (
-                format!(
-                    "magnet:?xt=urn:btih:{HEX}&as=https%3A%2F%2Fs.example%2Ff&ws=https%3A%2F%2Fw.example%2Ff"
-                ),
-                ok(
-                    h,
-                    vec![],
-                    vec![seed("https://s.example/f"), seed("https://w.example/f")],
-                    None,
-                ),
-            ),
-            (
-                format!("stream-magnet:?xt=urn:btih:{HEX}"),
-                ok(h, vec![], vec![], None),
-            ),
-            (
-                format!("MAGNET:?xt=urn:btih:{HEX}"),
-                MagnetExpectation::Missing,
-            ),
-            (
-                format!("STREAM-MAGNET:?xt=urn:btih:{HEX}"),
-                MagnetExpectation::Missing,
-            ),
-            (
-                format!("magnet:xt=urn:btih:{HEX}"),
-                MagnetExpectation::Missing,
-            ),
-            (
-                format!("magnet:?xt=urn:btih:{HEX}&dn=My%20Show%2BEP1"),
-                ok(h, vec![], vec![], Some("My Show EP1")),
-            ),
-            (
-                format!("magnet:?xt=urn:btih:{HEX}&dn=My+Show"),
-                ok(h, vec![], vec![], Some("My Show")),
-            ),
-            (
-                format!("magnet:?xt=urn:btih:{HEX}&dn=%E7%94%B5%E5%BD%B1"),
-                ok(h, vec![], vec![], Some("电影")),
-            ),
-            (
-                format!("magnet:?xt=urn:btih:{HEX}&ix=3"),
-                ok(h, vec![], vec![], None),
-            ),
-            (
-                format!("magnet:?xt=urn:btih:{HEX}00"),
-                ok(h, vec![], vec![], None),
-            ),
-            (
-                format!("magnet:?xt=urn:btih:{}", "0".repeat(32)),
-                MagnetExpectation::InvalidHash,
-            ),
-            (
-                format!(
-                    "magnet:?xt=urn:btmh:1220{}",
-                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                ),
-                MagnetExpectation::Missing,
-            ),
-            (
-                format!("magnet:?xt=urn:btih:{HEX}&xt=urn:btih:{}", "f".repeat(40)),
-                ok(other, vec![], vec![], None),
-            ),
-            (
-                format!("magnet:?xt=urn:btih:{}&xt=urn:btih:{HEX}", "f".repeat(40)),
-                ok(h, vec![], vec![], None),
-            ),
-            (
-                format!("magnet:?xt=urn%3Abtih%3A{HEX}"),
-                MagnetExpectation::Missing,
-            ),
-            (
-                "magnet:?xt=urn:btih:".to_string(),
-                MagnetExpectation::Missing,
-            ),
-            ("magnet:?".to_string(), MagnetExpectation::Missing),
-            ("magnet:".to_string(), MagnetExpectation::Missing),
-            (
-                format!("magnet:?xt=urn:btih:{HEX}#fragment"),
-                ok(h, vec![], vec![], None),
-            ),
-            (
-                format!("magnet:?xt=urn:btih:{HEX}&tr=not-a-url"),
-                ok(h, vec![], vec![], None),
-            ),
-            (
-                format!("magnet:?xt=urn:btih:{HEX}&tr=ftp%3A%2F%2Fx%2Fa"),
-                ok(h, vec![], vec![], None),
-            ),
-            (
-                format!("magnet:?xt=urn:btih:{HEX}&ws=ftp%3A%2F%2Fx%2Ff"),
-                ok(h, vec![], vec![], None),
-            ),
-            (
-                format!("magnet:?xt=urn:btih:{HEX}&tr=http%3A%2F%2Fa%2F%zz"),
-                MagnetExpectation::BadEncoding,
-            ),
+        #[rustfmt::skip]
+        let cases: &[(String, Magnet)] = &[
+            (format!("magnet:?xt=urn:btih:{HEX}"), magnet_ok(h)),
+            (format!("magnet:?xt=urn:btih:{}", HEX.to_ascii_uppercase()), magnet_ok(h)),
+            (format!("magnet:?xt=urn:btih:{BASE32}"), magnet_ok(h)),
+            (format!("magnet:?xt=urn:btih:{}", BASE32.to_ascii_lowercase()), magnet_ok(h)),
+            (format!("magnet:?xt=urn:btih:{HEX}&tr=http%3A%2F%2Fa.example%2Fann&tr=udp%3A%2F%2Fb.example%3A80"), Magnet::Ok { hash: h, trackers: vec![tracker("http://a.example/ann"), tracker("udp://b.example:80")], seeds: vec![], hint: None }),
+            (format!("magnet:?xt=urn:btih:{HEX}&tr=http%3A%2F%2Fa.example%2Fann&tr=http%3A%2F%2Fa.example%2Fann"), Magnet::Ok { hash: h, trackers: vec![tracker("http://a.example/ann")], seeds: vec![], hint: None }),
+            (format!("magnet:?xt=urn:btih:{HEX}&tr=HTTP%3A%2F%2FA.EXAMPLE%2Fx&tr=http%3A%2F%2Fa.example%2Fx"), Magnet::Ok { hash: h, trackers: vec![tracker("http://a.example/x")], seeds: vec![], hint: None }),
+            (format!("magnet:?xt=urn:btih:{HEX}&ws=https%3A%2F%2Fw.example%2Ff&ws=https%3A%2F%2Fw.example%2Ff"), Magnet::Ok { hash: h, trackers: vec![], seeds: vec![seed("https://w.example/f")], hint: None }),
+            (format!("magnet:?xt=urn:btih:{HEX}&as=https%3A%2F%2Fs.example%2Ff&ws=https%3A%2F%2Fw.example%2Ff"), Magnet::Ok { hash: h, trackers: vec![], seeds: vec![seed("https://s.example/f"), seed("https://w.example/f")], hint: None }),
+            (format!("stream-magnet:?xt=urn:btih:{HEX}"), magnet_ok(h)),
+            (format!("MAGNET:?xt=urn:btih:{HEX}"), Magnet::Missing),
+            (format!("magnet:xt=urn:btih:{HEX}"), Magnet::Missing),
+            (format!("magnet:?xt=urn:btih:{HEX}&dn=My%20Show%2BEP1"), Magnet::Ok { hash: h, trackers: vec![], seeds: vec![], hint: Some("My Show EP1") }),
+            (format!("magnet:?xt=urn:btih:{HEX}&dn=My+Show"), Magnet::Ok { hash: h, trackers: vec![], seeds: vec![], hint: Some("My Show") }),
+            (format!("magnet:?xt=urn:btih:{HEX}&dn=%E7%94%B5%E5%BD%B1"), Magnet::Ok { hash: h, trackers: vec![], seeds: vec![], hint: Some("电影") }),
+            (format!("magnet:?xt=urn:btih:{HEX}&ix=3"), magnet_ok(h)),
+            (format!("magnet:?xt=urn:btih:{HEX}00"), magnet_ok(h)),
+            (format!("magnet:?xt=urn:btih:{}", "0".repeat(32)), Magnet::InvalidHash),
+            (format!("magnet:?xt=urn:btmh:1220{}", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), Magnet::Missing),
+            (format!("magnet:?xt=urn:btih:{HEX}&xt=urn:btih:{}", "f".repeat(40)), magnet_ok(other)),
+            (format!("magnet:?xt=urn%3Abtih%3A{HEX}"), Magnet::Missing),
+            ("magnet:?xt=urn:btih:".to_string(), Magnet::Missing),
+            ("magnet:?".to_string(), Magnet::Missing),
+            ("magnet:".to_string(), Magnet::Missing),
+            (format!("magnet:?xt=urn:btih:{HEX}#fragment"), magnet_ok(h)),
+            (format!("magnet:?xt=urn:btih:{HEX}&tr=not-a-url"), magnet_ok(h)),
+            (format!("magnet:?xt=urn:btih:{HEX}&tr=ftp%3A%2F%2Fx%2Fa"), magnet_ok(h)),
+            (format!("magnet:?xt=urn:btih:{HEX}&ws=ftp%3A%2F%2Fx%2Ff"), magnet_ok(h)),
+            (format!("magnet:?xt=urn:btih:{HEX}&tr=http%3A%2F%2Fa%2F%zz"), Magnet::Percent),
         ];
         for (index, (uri, expected)) in cases.iter().enumerate() {
             match expected {
-                MagnetExpectation::Ok {
+                Magnet::Ok {
                     hash,
                     trackers,
                     seeds,
@@ -1746,8 +1658,8 @@ mod tests {
                 } => {
                     let actual = parse_magnet(uri).unwrap();
                     assert_eq!(actual.hash, *hash, "row MG{}", index + 1);
-                    assert_eq!(actual.trackers, *trackers, "row MG{}", index + 1);
-                    assert_eq!(actual.web_seeds, *seeds, "row MG{}", index + 1);
+                    assert_eq!(&actual.trackers, trackers, "row MG{}", index + 1);
+                    assert_eq!(&actual.web_seeds, seeds, "row MG{}", index + 1);
                     assert_eq!(
                         actual.filename_hint.as_deref(),
                         *hint,
@@ -1756,22 +1668,37 @@ mod tests {
                     );
                     assert!(!actual.private, "row MG{}", index + 1);
                 }
-                MagnetExpectation::Missing => assert!(
+                Magnet::Missing => assert!(
                     matches!(parse_magnet(uri), Err(MagnetError::MissingInfoHash)),
                     "row MG{}",
                     index + 1
                 ),
-                MagnetExpectation::InvalidHash => assert!(
+                Magnet::InvalidHash => assert!(
                     matches!(parse_magnet(uri), Err(MagnetError::InvalidInfoHash)),
                     "row MG{}",
                     index + 1
                 ),
-                MagnetExpectation::BadEncoding => assert!(
+                Magnet::Percent => assert!(
                     matches!(parse_magnet(uri), Err(MagnetError::InvalidPercentEncoding)),
                     "row MG{}",
                     index + 1
                 ),
             }
+        }
+        #[rustfmt::skip]
+        let hash_cases: &[(&str, bool)] = &[
+            ("0123456789abcdef0123456789abcdef01234567", true),
+            ("0123456789abcdef0123456789abcdef012345678", false),
+            ("AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH", true),
+            ("AERUKZ4JVPG66AJDIVTYTK6N54ASGRLHA", false),
+        ];
+        for (index, (value, expected)) in hash_cases.iter().enumerate() {
+            assert_eq!(
+                InfoHash::from_str(value).is_ok(),
+                *expected,
+                "hash row {}",
+                index + 1
+            );
         }
     }
 
@@ -1816,429 +1743,104 @@ mod tests {
         bencode(&B::Dict(entries))
     }
 
-    fn spans(layout: &TorrentLayout) -> Vec<(&str, u64, u64)> {
-        let mut out = Vec::new();
-        let mut index = 0u32;
-        while let Some(file) = layout.file(FileIdx::new(index)) {
-            out.push((file.path.as_path().to_str().unwrap(), file.len, file.offset));
-            index += 1;
+    fn standard_info<'a>() -> B<'a> {
+        B::Dict(vec![
+            ("length", B::Int(100)),
+            ("name", B::Str(b"test")),
+            ("piece length", B::Int(16384)),
+            ("pieces", B::Str(&PIECES)),
+        ])
+    }
+
+    fn with_private<'a>(value: B<'a>) -> B<'a> {
+        B::Dict(vec![
+            ("length", B::Int(100)),
+            ("name", B::Str(b"test")),
+            ("piece length", B::Int(16384)),
+            ("pieces", B::Str(&PIECES)),
+            ("private", value),
+        ])
+    }
+
+    fn file<'a>(length: i128, path: B<'a>) -> B<'a> {
+        B::Dict(vec![("length", B::Int(length)), ("path", path)])
+    }
+
+    fn strings<'a>(items: &[&'a str]) -> B<'a> {
+        B::List(items.iter().map(|item| B::Str(item.as_bytes())).collect())
+    }
+
+    #[derive(Default)]
+    struct TorrentCase {
+        bytes: Vec<u8>,
+        hash: Option<&'static str>,
+        name: Option<&'static str>,
+        private: Option<bool>,
+        spans: Option<Vec<(&'static str, u64, u64)>>,
+        trackers: Option<Vec<Tracker>>,
+        seeds: Option<Vec<WebSeed>>,
+    }
+
+    fn case(bytes: Vec<u8>) -> TorrentCase {
+        TorrentCase {
+            bytes,
+            ..TorrentCase::default()
         }
-        out
     }
 
     #[test]
     fn s_torrent_file_table() {
-        struct Row {
-            bytes: Vec<u8>,
-            hash: &'static str,
-            name: &'static str,
-            private: bool,
-            spans: Vec<(&'static str, u64, u64)>,
-        }
-        let rows = vec![
-            Row {
-                bytes: torrent(
-                    B::Dict(vec![
-                        ("length", B::Int(100)),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    vec![],
-                ),
-                hash: "1135dccb9cb60516eadae61ea752a47f4c5fbde2",
-                name: "test",
-                private: false,
-                spans: vec![("test", 100, 0)],
-            },
-            Row {
-                bytes: torrent(
-                    B::Dict(vec![
-                        ("name", B::Str(b"test")),
-                        ("length", B::Int(100)),
-                        ("pieces", B::Str(&PIECES)),
-                        ("piece length", B::Int(16384)),
-                    ]),
-                    vec![],
-                ),
-                hash: "2a1e646a1cf1a8724190dc681d245050f54fcdaf",
-                name: "test",
-                private: false,
-                spans: vec![("test", 100, 0)],
-            },
-            Row {
-                bytes: torrent(
-                    B::Dict(vec![
-                        ("length", B::Int(100)),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                        ("x-custom", B::Str(b"hello")),
-                    ]),
-                    vec![],
-                ),
-                hash: "85fa8a6fb75fe1d0e53b440fadf68a6ebfef5bc0",
-                name: "test",
-                private: false,
-                spans: vec![("test", 100, 0)],
-            },
-            Row {
-                bytes: torrent(
-                    B::Dict(vec![
-                        ("x-custom", B::Str(b"hello")),
-                        ("length", B::Int(100)),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    vec![],
-                ),
-                hash: "cae92c7c4f6a69d4da05627cbf21c3fe0529ac51",
-                name: "test",
-                private: false,
-                spans: vec![("test", 100, 0)],
-            },
-            Row {
-                bytes: torrent(
-                    B::Dict(vec![
-                        ("file tree", B::Dict(vec![])),
-                        (
-                            "files",
-                            B::List(vec![B::Dict(vec![
-                                ("length", B::Int(100)),
-                                ("path", B::List(vec![B::Str(b"a.mp4")])),
-                            ])]),
-                        ),
-                        ("meta version", B::Int(2)),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    vec![],
-                ),
-                hash: "7b12bf987eb05dfd2c34a3329125e3041341ac11",
-                name: "test",
-                private: false,
-                spans: vec![("test/a.mp4", 100, 0)],
-            },
-            Row {
-                bytes: torrent(
-                    B::Dict(vec![
-                        (
-                            "files",
-                            B::List(vec![B::Dict(vec![
-                                ("length", B::Int(10)),
-                                ("path", B::List(vec![B::Str(b"plain.mp4")])),
-                                ("path.utf-8", B::List(vec![B::Str(b"utf8.mp4")])),
-                            ])]),
-                        ),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    vec![],
-                ),
-                hash: "d7cacd681320c29c2989d77c1f51f477327c4656",
-                name: "test",
-                private: false,
-                spans: vec![("test/utf8.mp4", 10, 0)],
-            },
-            Row {
-                bytes: torrent(
-                    B::Dict(vec![
-                        (
-                            "files",
-                            B::List(vec![B::Dict(vec![
-                                ("length", B::Int(10)),
-                                ("path", B::List(vec![B::Str(b"plain.mp4")])),
-                                ("path.utf-8", B::List(vec![])),
-                            ])]),
-                        ),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    vec![],
-                ),
-                hash: "71c669605f667feac971121cc4ee8d035dab5d65",
-                name: "test",
-                private: false,
-                spans: vec![("test", 10, 0)],
-            },
-            Row {
-                bytes: torrent(
-                    B::Dict(vec![
-                        ("length", B::Int(100)),
-                        ("name", B::Str(b"test")),
-                        ("name.utf-8", B::Str(b"utftest")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    vec![],
-                ),
-                hash: "a9e8b8ce3bf83b8a0b0fce01ca6503b6322bfa6d",
-                name: "utftest",
-                private: false,
-                spans: vec![("utftest", 100, 0)],
-            },
-            Row {
-                bytes: torrent(
-                    B::Dict(vec![
-                        ("length", B::Int(100)),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                        ("private", B::Int(1)),
-                    ]),
-                    vec![],
-                ),
-                hash: "0f35b0f56fdf9894320ffaa89cd4332837f36307",
-                name: "test",
-                private: true,
-                spans: vec![("test", 100, 0)],
-            },
-            Row {
-                bytes: torrent(
-                    B::Dict(vec![
-                        (
-                            "files",
-                            B::List(vec![
-                                B::Dict(vec![
-                                    ("length", B::Int(0)),
-                                    ("path", B::List(vec![B::Str(b"empty.mp4")])),
-                                ]),
-                                B::Dict(vec![
-                                    ("length", B::Int(16384)),
-                                    ("path", B::List(vec![B::Str(b".pad"), B::Str(b"16384")])),
-                                ]),
-                                B::Dict(vec![
-                                    ("length", B::Int(5)),
-                                    ("path", B::List(vec![B::Str(b"movie.mp4")])),
-                                ]),
-                            ]),
-                        ),
-                        ("name", B::Str(b"root")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    vec![],
-                ),
-                hash: "b22ccc934b7c9fea7f33f07678c0efa39254a554",
-                name: "root",
-                private: false,
-                spans: vec![
-                    ("root/empty.mp4", 0, 0),
-                    ("root/.pad/16384", 16384, 0),
-                    ("root/movie.mp4", 5, 16384),
-                ],
-            },
-            Row {
-                bytes: torrent(
-                    B::Dict(vec![
-                        (
-                            "files",
-                            B::List(vec![B::Dict(vec![
-                                ("length", B::Int(10)),
-                                ("path", B::Str(b"plain.mp4")),
-                            ])]),
-                        ),
-                        ("name", B::Str(b"root")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    vec![],
-                ),
-                hash: "22c3dc870174b21b6a1fa693eab37ed315cdebf5",
-                name: "root",
-                private: false,
-                spans: vec![("root/plain.mp4", 10, 0)],
-            },
-            Row {
-                bytes: torrent(
-                    B::Dict(vec![
-                        ("length", B::Int(999)),
-                        (
-                            "files",
-                            B::List(vec![B::Dict(vec![
-                                ("length", B::Int(10)),
-                                ("path", B::List(vec![B::Str(b"a.mp4")])),
-                            ])]),
-                        ),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    vec![],
-                ),
-                hash: "c1c37aeb96cb8a54eb333e578579547b68aa8edb",
-                name: "test",
-                private: false,
-                spans: vec![("test/a.mp4", 10, 0)],
-            },
+        #[rustfmt::skip]
+        let cases: &[TorrentCase] = &[
+            TorrentCase { hash: Some("1135dccb9cb60516eadae61ea752a47f4c5fbde2"), name: Some("test"), spans: Some(vec![("test", 100, 0)]), ..case(torrent(standard_info(), vec![])) },
+            TorrentCase { hash: Some("2a1e646a1cf1a8724190dc681d245050f54fcdaf"), ..case(torrent(B::Dict(vec![("name", B::Str(b"test")), ("length", B::Int(100)), ("pieces", B::Str(&PIECES)), ("piece length", B::Int(16384))]), vec![])) },
+            TorrentCase { hash: Some("85fa8a6fb75fe1d0e53b440fadf68a6ebfef5bc0"), ..case(torrent(B::Dict(vec![("length", B::Int(100)), ("name", B::Str(b"test")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES)), ("x-custom", B::Str(b"hello"))]), vec![])) },
+            TorrentCase { hash: Some("7b12bf987eb05dfd2c34a3329125e3041341ac11"), spans: Some(vec![("test/a.mp4", 100, 0)]), ..case(torrent(B::Dict(vec![("file tree", B::Dict(vec![])), ("files", B::List(vec![file(100, strings(&["a.mp4"]))])), ("meta version", B::Int(2)), ("name", B::Str(b"test")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![])) },
+            TorrentCase { hash: Some("d7cacd681320c29c2989d77c1f51f477327c4656"), spans: Some(vec![("test/utf8.mp4", 10, 0)]), ..case(torrent(B::Dict(vec![("files", B::List(vec![B::Dict(vec![("length", B::Int(10)), ("path", strings(&["plain.mp4"])), ("path.utf-8", strings(&["utf8.mp4"]))])])), ("name", B::Str(b"test")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![])) },
+            TorrentCase { hash: Some("71c669605f667feac971121cc4ee8d035dab5d65"), spans: Some(vec![("test", 10, 0)]), ..case(torrent(B::Dict(vec![("files", B::List(vec![B::Dict(vec![("length", B::Int(10)), ("path", strings(&["plain.mp4"])), ("path.utf-8", strings(&[]))])])), ("name", B::Str(b"test")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![])) },
+            TorrentCase { hash: Some("a9e8b8ce3bf83b8a0b0fce01ca6503b6322bfa6d"), name: Some("utftest"), spans: Some(vec![("utftest", 100, 0)]), ..case(torrent(B::Dict(vec![("length", B::Int(100)), ("name", B::Str(b"test")), ("name.utf-8", B::Str(b"utftest")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![])) },
+            TorrentCase { hash: Some("0f35b0f56fdf9894320ffaa89cd4332837f36307"), private: Some(true), ..case(torrent(with_private(B::Int(1)), vec![])) },
+            TorrentCase { hash: Some("b22ccc934b7c9fea7f33f07678c0efa39254a554"), spans: Some(vec![("root/empty.mp4", 0, 0), ("root/.pad/16384", 16384, 0), ("root/movie.mp4", 5, 16384)]), ..case(torrent(B::Dict(vec![("files", B::List(vec![file(0, strings(&["empty.mp4"])), file(16384, strings(&[".pad", "16384"])), file(5, strings(&["movie.mp4"]))])), ("name", B::Str(b"root")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![])) },
+            TorrentCase { hash: Some("22c3dc870174b21b6a1fa693eab37ed315cdebf5"), spans: Some(vec![("root/plain.mp4", 10, 0)]), ..case(torrent(B::Dict(vec![("files", B::List(vec![file(10, B::Str(b"plain.mp4"))])), ("name", B::Str(b"root")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![])) },
+            TorrentCase { hash: Some("c1c37aeb96cb8a54eb333e578579547b68aa8edb"), spans: Some(vec![("test/a.mp4", 10, 0)]), ..case(torrent(B::Dict(vec![("length", B::Int(999)), ("files", B::List(vec![file(10, strings(&["a.mp4"]))])), ("name", B::Str(b"test")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![])) },
+            TorrentCase { trackers: Some(vec![tracker("http://top.example/a")]), ..case(torrent(standard_info(), vec![("announce", B::Str(b"http://top.example/a"))])) },
+            TorrentCase { trackers: Some(vec![tracker("http://t1.example/a"), tracker("udp://t2.example:80")]), ..case(torrent(standard_info(), vec![("announce", B::Str(b"http://top.example/a")), ("announce-list", B::List(vec![B::List(vec![B::Str(b"http://t1.example/a"), B::Str(b"http://t1.example/a")]), B::List(vec![B::Str(b"udp://t2.example:80")])]))])) },
+            TorrentCase { trackers: Some(vec![tracker("http://top.example/a")]), ..case(torrent(standard_info(), vec![("announce", B::Str(b"http://top.example/a")), ("announce-list", B::List(vec![]))])) },
+            TorrentCase { trackers: Some(vec![]), ..case(torrent(standard_info(), vec![("announce", B::Str(b"http://top.example/a")), ("announce-list", B::List(vec![B::List(vec![]), B::List(vec![])]))])) },
+            TorrentCase { seeds: Some(vec![seed("https://a.example/f")]), ..case(torrent(standard_info(), vec![("url-list", B::Str(b"https://a.example/f"))])) },
+            TorrentCase { seeds: Some(vec![]), ..case(torrent(standard_info(), vec![("url-list", B::Str(b""))])) },
+            TorrentCase { seeds: Some(vec![seed("https://a.example/f"), seed("https://b.example/g")]), ..case(torrent(standard_info(), vec![("url-list", B::List(vec![B::Str(b"https://a.example/f"), B::Str(b"https://a.example/f"), B::Str(b"https://b.example/g")]))])) },
+            TorrentCase { private: Some(false), ..case(torrent(with_private(B::Int(0)), vec![])) },
+            TorrentCase { private: Some(true), ..case(torrent(with_private(B::Int(2)), vec![])) },
+            TorrentCase { private: Some(true), ..case(torrent(with_private(B::Int(-1)), vec![])) },
+            TorrentCase { private: Some(true), ..case(torrent(with_private(B::Str(b"0")), vec![])) },
+            TorrentCase { name: Some("utftest"), spans: Some(vec![("utftest", 100, 0)]), ..case(torrent(B::Dict(vec![("length", B::Int(100)), ("name.utf-8", B::Str(b"utftest")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![])) },
+            TorrentCase { spans: Some(vec![("a/b.mp4", 100, 0)]), ..case(torrent(B::Dict(vec![("length", B::Int(100)), ("name", B::Str(b"a/b.mp4")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![])) },
+            TorrentCase { hash: Some("5194ec1af9375eba3b63fbbbfb184f0b7295f881"), name: Some("test"), ..case(torrent(B::Dict(vec![("length", B::Int(100)), ("name", B::Str(b"first")), ("name", B::Str(b"test")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![])) },
+            TorrentCase { hash: Some("17b2f1dc0b45a4e663e14a105c4b977719fe1890"), name: Some("test"), ..case(torrent(B::Dict(vec![("length", B::Int(100)), ("name", B::Str(b"test")), ("name.utf-8", B::Int(0)), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![])) },
+            TorrentCase { spans: Some(vec![("root/abs.mp4", 10, 0)]), ..case(torrent(B::Dict(vec![("files", B::List(vec![file(10, strings(&["/abs.mp4"]))])), ("name", B::Str(b"root")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![])) },
         ];
-        for (index, row) in rows.iter().enumerate() {
-            let meta = parse_torrent_file(&row.bytes).unwrap();
-            assert_eq!(meta.hash.to_string(), row.hash, "row T{}", index + 1);
-            assert_eq!(meta.name, row.name, "row T{}", index + 1);
-            assert_eq!(meta.private, row.private, "row T{}", index + 1);
-            assert_eq!(spans(&meta.layout), row.spans, "row T{}", index + 1);
+        for (index, case) in cases.iter().enumerate() {
+            let meta = parse_torrent_file(&case.bytes).unwrap();
+            if let Some(hash) = case.hash {
+                assert_eq!(meta.hash.to_string(), hash, "row {}", index + 1);
+            }
+            if let Some(name) = case.name {
+                assert_eq!(meta.name, name, "row {}", index + 1);
+            }
+            if let Some(private) = case.private {
+                assert_eq!(meta.private, private, "row {}", index + 1);
+            }
+            if let Some(expected) = &case.spans {
+                assert_eq!(&spans(&meta.layout), expected, "row {}", index + 1);
+            }
+            if let Some(trackers) = &case.trackers {
+                assert_eq!(&meta.trackers, trackers, "row {}", index + 1);
+            }
+            if let Some(seeds) = &case.seeds {
+                assert_eq!(&meta.web_seeds, seeds, "row {}", index + 1);
+            }
         }
-        let meta = parse_torrent_file(&torrent(
-            B::Dict(vec![
-                ("length", B::Int(100)),
-                ("name", B::Str(b"test")),
-                ("piece length", B::Int(16384)),
-                ("pieces", B::Str(&PIECES)),
-            ]),
-            vec![("announce", B::Str(b"http://top.example/a"))],
-        ))
-        .unwrap();
-        assert_eq!(meta.trackers, vec![tracker("http://top.example/a")]);
-        let meta = parse_torrent_file(&torrent(
-            B::Dict(vec![
-                ("length", B::Int(100)),
-                ("name", B::Str(b"test")),
-                ("piece length", B::Int(16384)),
-                ("pieces", B::Str(&PIECES)),
-            ]),
-            vec![
-                ("announce", B::Str(b"http://top.example/a")),
-                (
-                    "announce-list",
-                    B::List(vec![
-                        B::List(vec![
-                            B::Str(b"http://t1.example/a"),
-                            B::Str(b"http://t1.example/a"),
-                        ]),
-                        B::List(vec![B::Str(b"udp://t2.example:80")]),
-                    ]),
-                ),
-            ],
-        ))
-        .unwrap();
-        assert_eq!(
-            meta.trackers,
-            vec![
-                tracker("http://t1.example/a"),
-                tracker("udp://t2.example:80")
-            ]
-        );
-        let meta = parse_torrent_file(&torrent(
-            B::Dict(vec![
-                ("length", B::Int(100)),
-                ("name", B::Str(b"test")),
-                ("piece length", B::Int(16384)),
-                ("pieces", B::Str(&PIECES)),
-            ]),
-            vec![
-                ("announce", B::Str(b"http://top.example/a")),
-                ("announce-list", B::List(vec![])),
-            ],
-        ))
-        .unwrap();
-        assert_eq!(meta.trackers, vec![tracker("http://top.example/a")]);
-        let meta = parse_torrent_file(&torrent(
-            B::Dict(vec![
-                ("length", B::Int(100)),
-                ("name", B::Str(b"test")),
-                ("piece length", B::Int(16384)),
-                ("pieces", B::Str(&PIECES)),
-            ]),
-            vec![
-                ("announce", B::Str(b"http://top.example/a")),
-                (
-                    "announce-list",
-                    B::List(vec![B::List(vec![]), B::List(vec![])]),
-                ),
-            ],
-        ))
-        .unwrap();
-        assert!(meta.trackers.is_empty());
-        let meta = parse_torrent_file(&torrent(
-            B::Dict(vec![
-                ("length", B::Int(100)),
-                ("name", B::Str(b"test")),
-                ("piece length", B::Int(16384)),
-                ("pieces", B::Str(&PIECES)),
-            ]),
-            vec![("url-list", B::Str(b"https://a.example/f"))],
-        ))
-        .unwrap();
-        assert_eq!(meta.web_seeds, vec![seed("https://a.example/f")]);
-        let meta = parse_torrent_file(&torrent(
-            B::Dict(vec![
-                ("length", B::Int(100)),
-                ("name", B::Str(b"test")),
-                ("piece length", B::Int(16384)),
-                ("pieces", B::Str(&PIECES)),
-            ]),
-            vec![("url-list", B::Str(b""))],
-        ))
-        .unwrap();
-        assert!(meta.web_seeds.is_empty());
-        let meta = parse_torrent_file(&torrent(
-            B::Dict(vec![
-                ("length", B::Int(100)),
-                ("name", B::Str(b"test")),
-                ("piece length", B::Int(16384)),
-                ("pieces", B::Str(&PIECES)),
-            ]),
-            vec![(
-                "url-list",
-                B::List(vec![
-                    B::Str(b"https://a.example/f"),
-                    B::Str(b"https://a.example/f"),
-                    B::Str(b"https://b.example/g"),
-                ]),
-            )],
-        ))
-        .unwrap();
-        assert_eq!(
-            meta.web_seeds,
-            vec![seed("https://a.example/f"), seed("https://b.example/g")]
-        );
-        for (value, expected) in [
-            (B::Int(0), false),
-            (B::Int(2), true),
-            (B::Int(-1), true),
-            (B::Str(b"0"), true),
-        ] {
-            let meta = parse_torrent_file(&torrent(
-                B::Dict(vec![
-                    ("length", B::Int(100)),
-                    ("name", B::Str(b"test")),
-                    ("piece length", B::Int(16384)),
-                    ("pieces", B::Str(&PIECES)),
-                    ("private", value),
-                ]),
-                vec![],
-            ))
-            .unwrap();
-            assert_eq!(meta.private, expected);
-        }
-        let meta = parse_torrent_file(&torrent(
-            B::Dict(vec![
-                ("length", B::Int(100)),
-                ("name.utf-8", B::Str(b"utftest")),
-                ("piece length", B::Int(16384)),
-                ("pieces", B::Str(&PIECES)),
-            ]),
-            vec![],
-        ))
-        .unwrap();
-        assert_eq!(meta.name, "utftest");
-        assert_eq!(spans(&meta.layout), vec![("utftest", 100, 0)]);
-        let meta = parse_torrent_file(&torrent(
-            B::Dict(vec![
-                ("length", B::Int(100)),
-                ("name", B::Str(b"a/b.mp4")),
-                ("piece length", B::Int(16384)),
-                ("pieces", B::Str(&PIECES)),
-            ]),
-            vec![],
-        ))
-        .unwrap();
-        assert_eq!(spans(&meta.layout), vec![("a/b.mp4", 100, 0)]);
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2263,240 +1865,29 @@ mod tests {
 
     #[test]
     fn s_torrent_file_errors() {
-        let base_top = || -> Vec<(&str, B<'_>)> { vec![] };
-        let rows: Vec<(Vec<u8>, FileError)> = vec![
+        #[rustfmt::skip]
+        let rows: &[(Vec<u8>, FileError)] = &[
             (b"not bencode".to_vec(), FileError::Bencode),
             (b"i1e".to_vec(), FileError::Bencode),
             (b"d4:name4:teste".to_vec(), FileError::Missing),
             (b"d4:info4:teste".to_vec(), FileError::Missing),
-            (
-                torrent(
-                    B::Dict(vec![
-                        ("length", B::Int(100)),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    base_top(),
-                ),
-                FileError::Layout,
-            ),
-            (
-                torrent(
-                    B::Dict(vec![
-                        ("file tree", B::Dict(vec![])),
-                        ("meta version", B::Int(2)),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                    ]),
-                    base_top(),
-                ),
-                FileError::Layout,
-            ),
-            (
-                torrent(
-                    B::Dict(vec![
-                        ("length", B::Int(100)),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(0)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    base_top(),
-                ),
-                FileError::Layout,
-            ),
-            (
-                torrent(
-                    B::Dict(vec![
-                        ("length", B::Int(100)),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(-4)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    base_top(),
-                ),
-                FileError::Layout,
-            ),
-            (
-                torrent(
-                    B::Dict(vec![
-                        ("files", B::List(vec![])),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    base_top(),
-                ),
-                FileError::Layout,
-            ),
-            (
-                torrent(
-                    B::Dict(vec![
-                        ("length", B::Int(-5)),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    base_top(),
-                ),
-                FileError::Layout,
-            ),
-            (
-                torrent(
-                    B::Dict(vec![
-                        ("length", B::Int(18446744073709551616)),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    base_top(),
-                ),
-                FileError::Layout,
-            ),
-            (
-                torrent(
-                    B::Dict(vec![
-                        (
-                            "files",
-                            B::List(vec![
-                                B::Dict(vec![
-                                    ("length", B::Int(1 << 63)),
-                                    ("path", B::List(vec![B::Str(b"a")])),
-                                ]),
-                                B::Dict(vec![
-                                    ("length", B::Int(1 << 63)),
-                                    ("path", B::List(vec![B::Str(b"b")])),
-                                ]),
-                            ]),
-                        ),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    base_top(),
-                ),
-                FileError::Layout,
-            ),
-            (
-                torrent(
-                    B::Dict(vec![
-                        (
-                            "files",
-                            B::List(vec![B::Dict(vec![
-                                ("length", B::Int(10)),
-                                ("path", B::List(vec![B::Str(b".."), B::Str(b"evil.mp4")])),
-                            ])]),
-                        ),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    base_top(),
-                ),
-                FileError::Layout,
-            ),
-            (
-                torrent(
-                    B::Dict(vec![
-                        ("length", B::Int(100)),
-                        ("name", B::Str(b"../evil.mp4")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    base_top(),
-                ),
-                FileError::Layout,
-            ),
-            (
-                torrent(
-                    B::Dict(vec![
-                        (
-                            "files",
-                            B::List(vec![B::Dict(vec![
-                                ("length", B::Int(10)),
-                                ("path", B::List(vec![B::Str(b"a\0b.mp4")])),
-                            ])]),
-                        ),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    base_top(),
-                ),
-                FileError::Layout,
-            ),
-            (
-                torrent(
-                    B::Dict(vec![
-                        ("length", B::Int(100)),
-                        ("name", B::Str(b"")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    base_top(),
-                ),
-                FileError::Name,
-            ),
-            (
-                torrent(
-                    B::Dict(vec![
-                        ("length", B::Int(100)),
-                        ("name", B::Str(b"test")),
-                        ("name.utf-8", B::Str(b"")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    base_top(),
-                ),
-                FileError::Name,
-            ),
-            (
-                torrent(
-                    B::Dict(vec![
-                        ("length", B::Int(100)),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    vec![(
-                        "announce-list",
-                        B::List(vec![B::Str(b"http://t1.example/a")]),
-                    )],
-                ),
-                FileError::TrackerList,
-            ),
-            (
-                torrent(
-                    B::Dict(vec![
-                        (
-                            "files",
-                            B::List(vec![B::Dict(vec![(
-                                "path",
-                                B::List(vec![B::Str(b"a.mp4")]),
-                            )])]),
-                        ),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    base_top(),
-                ),
-                FileError::Layout,
-            ),
-            (
-                torrent(
-                    B::Dict(vec![
-                        (
-                            "files",
-                            B::List(vec![B::Dict(vec![("length", B::Int(10))])]),
-                        ),
-                        ("name", B::Str(b"test")),
-                        ("piece length", B::Int(16384)),
-                        ("pieces", B::Str(&PIECES)),
-                    ]),
-                    base_top(),
-                ),
-                FileError::Layout,
-            ),
+            (b"d1:x18446744073709551617:ae".to_vec(), FileError::Bencode),
+            (torrent(B::Dict(vec![("length", B::Int(100)), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![]), FileError::Layout),
+            (torrent(B::Dict(vec![("file tree", B::Dict(vec![])), ("meta version", B::Int(2)), ("name", B::Str(b"test")), ("piece length", B::Int(16384))]), vec![]), FileError::Layout),
+            (torrent(B::Dict(vec![("length", B::Int(100)), ("name", B::Str(b"test")), ("piece length", B::Int(0)), ("pieces", B::Str(&PIECES))]), vec![]), FileError::Layout),
+            (torrent(B::Dict(vec![("length", B::Int(100)), ("name", B::Str(b"test")), ("piece length", B::Int(-4)), ("pieces", B::Str(&PIECES))]), vec![]), FileError::Layout),
+            (torrent(B::Dict(vec![("files", B::List(vec![])), ("name", B::Str(b"test")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![]), FileError::Layout),
+            (torrent(B::Dict(vec![("length", B::Int(-5)), ("name", B::Str(b"test")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![]), FileError::Layout),
+            (torrent(B::Dict(vec![("length", B::Int(18446744073709551616)), ("name", B::Str(b"test")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![]), FileError::Layout),
+            (torrent(B::Dict(vec![("files", B::List(vec![file(1 << 63, strings(&["a"])), file(1 << 63, strings(&["b"]))])), ("name", B::Str(b"test")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![]), FileError::Layout),
+            (torrent(B::Dict(vec![("files", B::List(vec![file(10, strings(&["..", "evil.mp4"]))])), ("name", B::Str(b"test")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![]), FileError::Layout),
+            (torrent(B::Dict(vec![("length", B::Int(100)), ("name", B::Str(b"../evil.mp4")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![]), FileError::Layout),
+            (torrent(B::Dict(vec![("files", B::List(vec![file(10, strings(&["a\0b.mp4"]))])), ("name", B::Str(b"test")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![]), FileError::Layout),
+            (torrent(B::Dict(vec![("length", B::Int(100)), ("name", B::Str(b"")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![]), FileError::Name),
+            (torrent(B::Dict(vec![("length", B::Int(100)), ("name", B::Str(b"test")), ("name.utf-8", B::Str(b"")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![]), FileError::Name),
+            (torrent(standard_info(), vec![("announce-list", B::List(vec![B::Str(b"http://t1.example/a")]))]), FileError::TrackerList),
+            (torrent(B::Dict(vec![("files", B::List(vec![B::Dict(vec![("path", strings(&["a.mp4"]))])])), ("name", B::Str(b"test")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![]), FileError::Layout),
+            (torrent(B::Dict(vec![("files", B::List(vec![B::Dict(vec![("length", B::Int(10))])])), ("name", B::Str(b"test")), ("piece length", B::Int(16384)), ("pieces", B::Str(&PIECES))]), vec![]), FileError::Layout),
         ];
         for (index, (bytes, expected)) in rows.iter().enumerate() {
             assert_eq!(
@@ -2506,48 +1897,42 @@ mod tests {
                 index + 1
             );
         }
-        let meta = parse_torrent_file(&torrent(
-            B::Dict(vec![
-                (
-                    "files",
-                    B::List(vec![B::Dict(vec![
-                        ("length", B::Int(10)),
-                        ("path", B::List(vec![B::Str(b"/abs.mp4")])),
-                    ])]),
-                ),
-                ("name", B::Str(b"root")),
-                ("piece length", B::Int(16384)),
-                ("pieces", B::Str(&PIECES)),
-            ]),
-            base_top(),
-        ))
-        .unwrap();
-        assert_eq!(spans(&meta.layout), vec![("root/abs.mp4", 10, 0)]);
-        let meta = parse_torrent_file(&torrent(
+        let nested = |depth: usize| {
+            let mut value = B::Int(0);
+            for _ in 0..depth {
+                value = B::List(vec![value]);
+            }
+            torrent(standard_info(), vec![("x", value)])
+        };
+        assert!(parse_torrent_file(&nested(99)).is_ok());
+        assert!(matches!(
+            parse_torrent_file(&nested(100)),
+            Err(TorrentFileError::InvalidBencode)
+        ));
+        let zero = torrent(
             B::Dict(vec![
                 ("length", B::Int(0)),
                 ("name", B::Str(b"test")),
                 ("piece length", B::Int(16384)),
                 ("pieces", B::Str(&PIECES)),
             ]),
-            base_top(),
-        ))
-        .unwrap();
+            vec![],
+        );
+        let meta = parse_torrent_file(&zero).unwrap();
         assert_eq!(spans(&meta.layout), vec![("test", 0, 0)]);
         assert!(matches!(
             meta.layout.choose(&FileChoice::LargestVideo),
             Err(ChooseError::NoVideo)
         ));
-        let meta = parse_torrent_file(&torrent(
+        let odd = torrent(
             B::Dict(vec![
                 ("length", B::Int(100)),
                 ("name", B::Str(b"test")),
                 ("piece length", B::Int(16384)),
                 ("pieces", B::Str(&[0xab; 25])),
             ]),
-            base_top(),
-        ))
-        .unwrap();
-        assert_eq!(meta.name, "test");
+            vec![],
+        );
+        assert!(parse_torrent_file(&odd).is_ok());
     }
 }
