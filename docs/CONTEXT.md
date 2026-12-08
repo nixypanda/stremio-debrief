@@ -89,6 +89,12 @@ prefetch + reuse existing qBittorrent", hence this project.
 14. **Single crate, cohesive modules:** no splitting into many small files
     (e.g. no separate `ids.rs`/`units.rs`). Torrent concerns and cache concerns
     are separate modules.
+15. **Respect foreign qBittorrent torrents.** The target host runs the *arr
+    stack on the same qBittorrent. If a requested info hash already exists
+    **outside** the `stremio-debrief` category, the app refuses that candidate
+    (HTTP 502, `foreignTorrent`), never starts, stops, modifies or deletes it,
+    and prefetch moves on to the next candidate. This is an intentional
+    difference from Node (PARITY D7).
 
 ## Former proposals (approved by the user)
 

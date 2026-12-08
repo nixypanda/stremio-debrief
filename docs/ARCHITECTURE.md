@@ -127,12 +127,16 @@ where they are enforced, may not be weakened.
 ```rust
 pub struct Timestamp(i64);          // unix milliseconds; persisted as INTEGER
 impl Timestamp { pub fn plus(self, d: Duration) -> Self; pub fn since(self, earlier: Self) -> Duration; }
-pub const IDLE_GRACE: Duration = 60 s;      // "recently used" window (Node: 60 000 ms)
+pub const IDLE_GRACE: Duration = 60 s;   // eviction "recently used" window; fixed (Node prefetch.mjs)
 pub const PREFETCH_RETRY: Duration = 60 s;
-pub const METADATA_TIMEOUT: Duration = 90 s;
 ```
 
-The shell passes `now: Timestamp` into every core function that needs time.
+The metadata timeout is **not** a constant: it is `metadataTimeoutMs` (default
+90 s) from config, used by the shell while waiting for metadata. Idle park and
+direct-view expiry use `idleReleaseMs` (default 60 s), passed to `maintain` as
+`idle_release`. The 60 s eviction grace above stays fixed and is unaffected by
+config. The shell passes `now: Timestamp` into every core function that needs
+time.
 
 ### 4.2 `core/torrent.rs` — torrents, files, bytes
 
@@ -180,7 +184,7 @@ impl TorrentLayout {
 }
 pub struct ChosenFile { pub idx: FileIdx, pub path: RelPath, pub len: ByteLen, pub media: MediaType, pub pieces: FilePieces }
 
-pub struct MediaType(&'static str); // extension table: mkv, mp4, m4v, avi, webm, mov, ts, m2ts (+ fallback octet-stream)
+pub struct MediaType(&'static str); // the one extension table (PARITY §3.4): mkv, mp4, m4v, avi, webm, mov, ts, m2ts, vtt, jpg, jpeg, png, mp3, zip (+ octet-stream)
 
 /// A satisfiable range of a specific file. Only constructible by `parse`.
 pub struct ByteRange { start: u64, end: u64 }   // inclusive, start ≤ end < len
@@ -225,11 +229,15 @@ pub enum ContentId { Movie(ImdbId), Episode(Episode), Other(String) }
 
 pub struct ContentRef { pub kind: StremioType, pub id: ContentId }
 
-pub struct SourceId(String);                     // the source manifest's `id`, or its name if there is no id (Node parity)
+pub struct SourceId(String);                     // the source manifest's `id`, or its display name if there is no id (Node parity)
 
 pub struct ManifestUrl(Url);                     // http(s), path ends with /manifest.json
 pub enum AddonFlavor { Torrentio { stripped: Vec<String> }, Generic }
-pub struct StreamAddonUrl { pub url: ManifestUrl, pub flavor: AddonFlavor }
+pub struct StreamAddonUrl {
+    pub url: ManifestUrl,
+    pub flavor: AddonFlavor,
+    pub manifest: AddonManifest,                 // the configured inline `manifest`, or the default below
+}
 impl StreamAddonUrl {
     /// Parses a configured URL. For torrentio hosts, removes debrid keys and
     /// `debridoptions` from the config path segment and records what was removed.
@@ -239,7 +247,25 @@ impl StreamAddonUrl {
 pub struct AddonManifest { pub id: Option<String>, pub name: String, pub stream: Vec<ResourceScope>, pub meta: Vec<ResourceScope>, pub types: Vec<StremioType> }
 pub struct ResourceScope { pub types: Option<Vec<StremioType>>, pub id_prefixes: Option<Vec<String>> }
 impl AddonManifest { pub fn serves_streams(&self, c: &ContentRef) -> bool; pub fn serves_meta(&self, kind: &StremioType, id: &str) -> bool; }
+```
 
+**Manifests are never fetched.** A configured source uses its inline
+`manifest` object, or the default
+`{ name: <entry name or "Torrent">, stream: [ResourceScope { types:
+["movie","series","anime","other"], id_prefixes: None }], meta: [], types:
+["movie","series","anime","other"] }` (no `id`, no `idPrefixes`) when none was
+given. `serves_streams`/`serves_meta`, `sources.json` and the `/manifest.json`
+type union all read this manifest. A source serves `meta` only if its manifest
+declares a `meta` resource. `SourceId = manifest.id || the source's display
+name` (PARITY §2.1). At config parse,
+sources are de-duplicated by URL; an entry is dropped if its manifest id is
+`local.stremio.cache` or its URL points back at this server (same port, path
+under `/<token>/`), and only URLs ending in `/manifest.json` are accepted. The
+`metadataSource` is the synthetic manifest
+`{ name: "Metadata", meta: [ResourceScope { types: ["series","anime"],
+id_prefixes: None }], types: ["series","anime"] }`, considered first for meta.
+
+```rust
 /// What a raw addon stream points at. Produced by `classify` (pure).
 pub enum StreamTarget {
     Torrent(TorrentRef),          // infoHash or magnet: complete without IO
@@ -293,6 +319,7 @@ pub enum FileFailure { MetadataTimeout, NoDisk, Backend(String) }
 pub struct CachedFile {
     pub idx: FileIdx, pub path: RelPath, pub len: ByteLen, pub media: MediaType,
     pub origin: Origin, pub intent: Intent, pub last_access: Timestamp, pub progress: FileProgress,
+    pub paused_downloaded: ByteSize,    // bytes at pause time; shown while paused and not Complete
 }
 
 pub enum RunState { Active, Paused }   // user pause, whole torrent; complete files stay playable
@@ -347,7 +374,8 @@ pub enum Action {
     Ensure(FileKey),            // (re)add to the backend and download
     WakePrefetch,
 }
-pub fn maintain(entries, live, backend: &[BackendFileStatus], protect, usage, limits, now) -> Vec<Action>;
+pub fn maintain(entries, live, backend: &[BackendFileStatus], protect, usage, limits,
+                idle_release: Duration, now) -> Vec<Action>;
 pub fn on_startup(entries, cursor: Option<&PlaybackCursor>, prefetch_enabled: bool) -> Vec<Action>;
 ```
 
@@ -404,11 +432,18 @@ flight (Node `stalePrefetch`).
 §6), so the existing config file can be reused. `Config: TryFrom<RawConfig>`
 yields: `Listen { host, port }`, `BaseUrl` (http(s), no trailing slash),
 `Token` (`[A-Za-z0-9_-]{24,128}`, constant-time compare), `CacheDir`/`StateDir`,
-`CacheLimits`, `Option<PrefetchConfig>`, `metadata_source: Option<ManifestUrl>`,
-`sources: Vec<StreamAddonUrl>`, `default_trackers: Vec<Tracker>`, and
+`CacheLimits`, `Option<PrefetchConfig>`, `metadata_source: Option<ManifestUrl>`
+(paired with the synthetic metadata manifest from §4.3), `sources:
+Vec<StreamAddonUrl>` (each carrying its inline or default manifest),
+`default_trackers: Vec<Tracker>`, the parsed timing `Duration`s
+(`metadata_timeout`, `idle_release`, `maintenance_interval`), and
 `backend: BackendConfig::QBittorrent { url, username, password_file, … }`.
-Unknown keys that belonged to the Node app (`autoDiscoverAddons`,
-`preventSleep`, `addonRefreshMs`) are accepted and ignored with a warning.
+Parsing de-duplicates sources by URL, drops one whose manifest id is
+`local.stremio.cache` or whose URL points back at this server, and accepts only
+http(s) URLs whose path ends in `/manifest.json`. Unknown keys that belonged to
+the Node app (`autoDiscoverAddons`, `preventSleep`, `language`,
+`stremioProfileDir`) are accepted and ignored with a warning; `addonRefreshMs`
+is accepted only for the reported `sources.json.refreshSeconds`.
 
 ### 5.2 `backend/` — the pluggable seam
 
@@ -424,6 +459,7 @@ pub trait DownloadBackend: Send + Sync + 'static {
     fn capabilities(&self) -> Capabilities;
     fn ensure(&self, t: &TorrentRef, src: TorrentSource) -> impl Future<Output = Result<BackendRef, BackendError>> + Send; // idempotent; starts stopped until a file is selected
     fn metadata(&self, r: &BackendRef) -> impl Future<Output = Result<Metadata, BackendError>> + Send;
+    fn export(&self, r: &BackendRef) -> impl Future<Output = Result<Vec<u8>, BackendError>> + Send; // current .torrent bytes, saved under stateDir/torrents/<hash>.torrent
     fn select(&self, r: &BackendRef, files: &[FileIdx]) -> impl Future<Output = Result<(), BackendError>> + Send; // only these files; sequential; first/last piece; start
     fn availability(&self, r: &BackendRef, f: &ChosenFile) -> impl Future<Output = Result<Availability, BackendError>> + Send;
     fn locate(&self, r: &BackendRef, f: &ChosenFile) -> impl Future<Output = Result<Locator, BackendError>> + Send;
@@ -441,20 +477,23 @@ be scripted: metadata delay, piece arrival rate, failures.
 
 ### 5.3 `addons.rs`
 
-Fetches manifests (cached with a refresh interval), `/stream/{type}/{id}.json`
-(15 s timeout) and `/meta/{type}/{id}.json` (15 s), and `.torrent` URLs (8 s
-timeout, 16 MiB cap, `proxyHeaders.request` forwarded). It deserializes into
-permissive DTOs, then calls `core::stremio::classify` and
-`core::torrent::parse_torrent_file`. Failures from one source are logged and
-skipped (Node parity: `Promise.allSettled`). Downloaded `.torrent` bytes are
-kept under `stateDir/torrents/<hash>.torrent` so a later play can add the
-torrent without peers for metadata.
+**Never fetches manifests.** It keeps each configured source's inline
+`manifest` (§4.3) or its default, and answers stream/meta compatibility and
+`sources.json` from it. Fetches `/stream/{type}/{id}.json` (15 s timeout) and
+`/meta/{type}/{id}.json` (15 s), and `.torrent` URLs (8 s timeout, 16 MiB cap,
+`proxyHeaders.request` forwarded). It deserializes into permissive DTOs, then
+calls `core::stremio::classify` and `core::torrent::parse_torrent_file`.
+Failures from one source are logged and skipped (Node parity:
+`Promise.allSettled`). A `.torrent` downloaded for a stream is kept under
+`stateDir/torrents/<hash>.torrent`; after metadata resolves, the service also
+exports and stores the torrent for **every** torrent, including magnets
+(§5.5), so a later play can add it without peers for metadata.
 
 ### 5.4 `store.rs`
 
 Tables: `torrents(hash PK, run, peers_json)`, `files(hash FK, idx, path, len,
 media, kind, content_id, source_id, intent, prefetch_parent, last_access,
-progress, failure, PK(hash, idx))`, `playback_cursor(singleton)`.
+progress, failure, paused_downloaded, PK(hash, idx))`, `playback_cursor(singleton)`.
 The store loads rows into core types via `TryFrom`, so a corrupt row is an
 error. Writes go through `Store::save_torrent(&TorrentEntry)` (replaces the
 torrent row and all its file rows inside one `BEGIN IMMEDIATE` transaction) and
@@ -489,11 +528,14 @@ Use cases exposed to `http.rs`: `streams(ContentRef)`,
    it directly. qBittorrent is not involved, so this works while qBittorrent is
    down.
 2. Otherwise go through the backend: paused → 409, evicting → 409, `ensure`,
-   wait for metadata (90 s → 504), `choose`, parse the range, and on GET run
-   admission and `select`, upsert the entry, and record playback if the request
-   is meaningful. Stream with a wait-for-pieces loop: get `readable_from`,
-   send it, wait with backoff when it is 0, and stop when the client
-   disconnects.
+   wait for metadata (`metadata_timeout`, default 90 s → 504; then `export` and
+   save `stateDir/torrents/<hash>.torrent`), `choose`, parse the range. On GET:
+   if meaningful, **record playback first** (PARITY §3.5 step 7 — obsolete
+   prefetches are cancelled before space is needed, and the playback stays
+   recorded if admission then fails), then admission and `select`, upsert the
+   entry, persist, and wake prefetch. Stream with a wait-for-pieces loop: get
+   `readable_from`, send it, wait with backoff when it is 0, and stop when the
+   client disconnects.
 
 ### 5.6 `http.rs`
 
@@ -521,4 +563,5 @@ and the error status.
 | torrent removed while resolving | 409 | torrentStopped |
 | metadata timeout | 504 | metadataTimeout |
 | cache full / no disk | 507 | cacheFull / noDisk |
+| info hash already in qBittorrent outside our category | 502 | foreignTorrent (D7) |
 | backend or addon failure | 502 | backend message |
