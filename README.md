@@ -305,3 +305,4 @@ L4 differential suite against the Node app (requires `node` and
 - [docs/PARITY.md](docs/PARITY.md): behaviour specification and test plan
 - [docs/QBITTORRENT.md](docs/QBITTORRENT.md): backend contract
 - [docs/STATUS.md](docs/STATUS.md): task board
+- [docs/REPORT.md](docs/REPORT.md): build report and test evidence
