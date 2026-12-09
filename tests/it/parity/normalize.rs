@@ -131,6 +131,14 @@ pub fn cors_headers(headers: &reqwest::header::HeaderMap) -> Vec<(String, String
     out
 }
 
+fn normalize_manifest_id(value: Option<&Value>) -> Value {
+    match value.and_then(Value::as_str) {
+        Some("local.stremio.cache") => json!("stremio.debrief"),
+        Some(id) => json!(id),
+        None => value.cloned().unwrap_or(Value::Null),
+    }
+}
+
 pub fn normalize_manifest(value: &Value, base_url: &str, token: &str) -> Value {
     let logo = value
         .get("logo")
@@ -152,7 +160,7 @@ pub fn normalize_manifest(value: &Value, base_url: &str, token: &str) -> Value {
     types.sort();
     types.dedup();
     json!({
-        "id": value.get("id"),
+        "id": normalize_manifest_id(value.get("id")),
         "resources": value.get("resources"),
         "catalogs": value.get("catalogs"),
         "behaviorHints": value.get("behaviorHints"),
@@ -196,6 +204,25 @@ fn without_nulls(value: Value) -> Value {
     }
 }
 
+fn normalize_binge_group(group: &str) -> String {
+    match group.strip_prefix("cache-local-") {
+        Some(suffix) => format!("debrief-{suffix}"),
+        None => group.to_string(),
+    }
+}
+
+fn normalize_behavior_hints(value: Value) -> Value {
+    let mut value = without_nulls(value);
+    let group = value
+        .get("bingeGroup")
+        .and_then(Value::as_str)
+        .map(normalize_binge_group);
+    if let Some(group) = group {
+        value["bingeGroup"] = json!(group);
+    }
+    value
+}
+
 pub fn decode_play_link(url: &str, key: &PlayKey) -> Option<PlayDescriptor> {
     let link = url.split("/play/").nth(1)?.split('/').next()?;
     PlayDescriptor::decode(link, key).ok()
@@ -224,7 +251,7 @@ pub fn normalize_streams(value: &Value, key: &PlayKey) -> Value {
                         "label": label,
                         "description": stream.get("description").cloned().unwrap_or(Value::Null),
                         "subtitles": stream.get("subtitles").cloned().unwrap_or(Value::Null),
-                        "behaviorHints": without_nulls(stream.get("behaviorHints").cloned().unwrap_or(Value::Null)),
+                        "behaviorHints": normalize_behavior_hints(stream.get("behaviorHints").cloned().unwrap_or(Value::Null)),
                         "descriptor": descriptor,
                     })
                 })
