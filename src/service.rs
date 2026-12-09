@@ -45,6 +45,7 @@ const MIN_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(1);
 const METADATA_POLL: Duration = Duration::from_millis(250);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const ABORT_GRACE: Duration = Duration::from_secs(1);
 const FILE_OPEN_BACKOFF: Duration = Duration::from_millis(500);
 
 type Chunk = Result<axum::body::Bytes, std::io::Error>;
@@ -408,6 +409,15 @@ fn live_snapshot(state: &LiveState) -> Live {
     }
 }
 
+fn access_stamp(state: &LiveState, hash: InfoHash) -> Option<Timestamp> {
+    match (state.live_access.get(&hash), state.direct_access.get(&hash)) {
+        (Some(live), Some(direct)) => Some((*live).max(*direct)),
+        (Some(live), None) => Some(*live),
+        (None, Some(direct)) => Some(*direct),
+        (None, None) => None,
+    }
+}
+
 fn protect(state: &LiveState) -> Protected {
     match &state.prefetch {
         None => Protected::empty(),
@@ -627,20 +637,22 @@ impl<B: DownloadBackend> Inner<B> {
             .join(format!("{hash}.torrent"))
     }
 
-    fn spawn_abortable(
-        self: &Arc<Self>,
-        future: impl Future<Output = ()> + Send + 'static,
-    ) -> Option<tokio::task::AbortHandle> {
+    fn spawn(self: &Arc<Self>, future: impl Future<Output = ()> + Send + 'static) -> bool {
         let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
         while tasks.try_join_next().is_some() {}
         if self.closing() {
-            return None;
+            return false;
         }
-        Some(tasks.spawn(future))
+        tasks.spawn(future);
+        true
     }
 
-    fn spawn(self: &Arc<Self>, future: impl Future<Output = ()> + Send + 'static) {
-        let _ = self.spawn_abortable(future);
+    async fn send_chunk(&self, sender: &ChunkSender, chunk: Chunk) -> bool {
+        let mut shutdown = self.shutdown.subscribe();
+        tokio::select! {
+            result = sender.send(chunk) => result.is_ok(),
+            _ = shutdown.wait_for(|value| *value) => false,
+        }
     }
 
     async fn detached<T, F>(self: &Arc<Self>, body: F) -> Result<T, ServiceError>
@@ -649,19 +661,12 @@ impl<B: DownloadBackend> Inner<B> {
         F: Future<Output = Result<T, ServiceError>> + Send + 'static,
     {
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let Some(abort) = self.spawn_abortable(async move {
+        if !self.spawn(async move {
             let _ = sender.send(body.await);
-        }) else {
+        }) {
             return Err(ServiceError::Stopped);
-        };
-        let mut shutdown = self.shutdown.subscribe();
-        tokio::select! {
-            result = receiver => result.unwrap_or(Err(ServiceError::Stopped)),
-            _ = shutdown.wait_for(|value| *value) => {
-                abort.abort();
-                Err(ServiceError::Stopped)
-            }
         }
+        receiver.await.unwrap_or(Err(ServiceError::Stopped))
     }
 
     async fn start(
@@ -746,7 +751,13 @@ impl<B: DownloadBackend> Inner<B> {
         .await;
         if drained.is_err() {
             tasks.abort_all();
-            while tasks.join_next().await.is_some() {}
+            let reaped = tokio::time::timeout(ABORT_GRACE, async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+            if reaped.is_err() {
+                tracing::warn!("tasks still running after shutdown");
+            }
         }
         if tokio::time::timeout(SHUTDOWN_GRACE, self.mutation.lock())
             .await
@@ -1211,7 +1222,8 @@ impl<B: DownloadBackend> Inner<B> {
                 let notified = gate.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if !{ self.lock().evictions.contains_key(&hash) } {
+                let current = { self.lock().evictions.get(&hash).cloned() };
+                if !current.is_some_and(|current| Arc::ptr_eq(&current, &gate)) {
                     continue;
                 }
                 notified.await;
@@ -1335,6 +1347,48 @@ impl<B: DownloadBackend> Inner<B> {
         .await
     }
 
+    async fn run_admission_steps(
+        &self,
+        steps: Vec<AdmissionStep>,
+        excluded: &mut HashSet<InfoHash>,
+    ) -> Result<usize, ServiceError> {
+        let mut moved = 0;
+        for step in steps {
+            match step {
+                AdmissionStep::Evict(hash) => {
+                    if excluded.contains(&hash) {
+                        continue;
+                    }
+                    match self.evict_locked(hash, EvictMode::Automatic).await {
+                        Ok(EvictionResult::Evicted) => moved += 1,
+                        Ok(EvictionResult::Skipped) => {
+                            excluded.insert(hash);
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "admission evict");
+                            excluded.insert(hash);
+                        }
+                    }
+                }
+                AdmissionStep::DropFile(key) => {
+                    self.drop_file_locked(key).await?;
+                    let gone = {
+                        let state = self.lock();
+                        state
+                            .entries
+                            .get(&key.hash)
+                            .and_then(|entry| entry.file(key.idx))
+                            .is_none()
+                    };
+                    if gone {
+                        moved += 1;
+                    }
+                }
+            }
+        }
+        Ok(moved)
+    }
+
     async fn select_file_locked(
         self: &Arc<Self>,
         descriptor: &PlayDescriptor,
@@ -1384,84 +1438,45 @@ impl<B: DownloadBackend> Inner<B> {
                 now(),
             )
         };
-        let mut skipped = false;
-        for step in admission_plan.steps {
-            match step {
-                AdmissionStep::Evict(hash) => {
-                    if self.evict_locked(hash, EvictMode::Automatic).await?
-                        == EvictionResult::Skipped
-                    {
-                        skipped = true;
-                    }
-                }
-                AdmissionStep::DropFile(key) => {
-                    self.drop_file_locked(key).await?;
-                }
+        let mut excluded = HashSet::new();
+        let mut plan = admission_plan;
+        loop {
+            let outcome = plan.outcome;
+            let empty = plan.steps.is_empty();
+            let before = excluded.len();
+            let moved = self.run_admission_steps(plan.steps, &mut excluded).await?;
+            if let Err(error) = outcome {
+                return Err(match error {
+                    cache::AdmissionError::CacheFull => ServiceError::CacheFull,
+                    cache::AdmissionError::NoDisk => ServiceError::NoDisk,
+                });
             }
-        }
-        if let Err(error) = admission_plan.outcome {
-            return Err(match error {
-                cache::AdmissionError::CacheFull => ServiceError::CacheFull,
-                cache::AdmissionError::NoDisk => ServiceError::NoDisk,
-            });
-        }
-        if skipped {
-            loop {
-                let usage = DiskUsage {
-                    free: self.free_space()?,
-                };
-                let plan = {
-                    let state = self.lock();
-                    cache::admit(
-                        &entries_snapshot(&state),
-                        &live_snapshot(&state),
-                        &protect(&state),
-                        usage,
-                        self.config.limits(),
-                        key,
-                        chosen.len(),
-                        backend_done,
-                        &admission,
-                        now(),
-                    )
-                };
-                let outcome = plan.outcome;
-                let mut moved = 0;
-                for step in plan.steps {
-                    match step {
-                        AdmissionStep::Evict(hash) => {
-                            if self.evict_locked(hash, EvictMode::Automatic).await?
-                                == EvictionResult::Evicted
-                            {
-                                moved += 1;
-                            }
-                        }
-                        AdmissionStep::DropFile(key) => {
-                            self.drop_file_locked(key).await?;
-                            let gone = {
-                                let state = self.lock();
-                                state
-                                    .entries
-                                    .get(&key.hash)
-                                    .and_then(|entry| entry.file(key.idx))
-                                    .is_none()
-                            };
-                            if gone {
-                                moved += 1;
-                            }
-                        }
-                    }
-                }
-                if let Err(error) = outcome {
-                    return Err(match error {
-                        cache::AdmissionError::CacheFull => ServiceError::CacheFull,
-                        cache::AdmissionError::NoDisk => ServiceError::NoDisk,
-                    });
-                }
-                if moved == 0 {
-                    return Err(ServiceError::CacheFull);
-                }
+            if empty {
+                break;
             }
+            if moved == 0 && excluded.len() == before {
+                return Err(ServiceError::CacheFull);
+            }
+            let usage = DiskUsage {
+                free: self.free_space()?,
+            };
+            plan = {
+                let state = self.lock();
+                let mut live = live_snapshot(&state);
+                live.evicting.extend(excluded.iter().copied());
+                cache::admit(
+                    &entries_snapshot(&state),
+                    &live,
+                    &protect(&state),
+                    usage,
+                    self.config.limits(),
+                    key,
+                    chosen.len(),
+                    backend_done,
+                    &admission,
+                    now(),
+                )
+            };
         }
         if let Err(error) = self.backend.select(reference, &[chosen.idx]).await {
             if matches!(error, BackendError::NotFound) {
@@ -2070,12 +2085,7 @@ impl<B: DownloadBackend> Inner<B> {
                 {
                     continue;
                 }
-                let stamp = match (state.live_access.get(&hash), state.direct_access.get(&hash)) {
-                    (Some(live), Some(direct)) => Some((*live).max(*direct)),
-                    (Some(live), None) => Some(*live),
-                    (None, Some(direct)) => Some(*direct),
-                    (None, None) => None,
-                };
+                let stamp = access_stamp(&state, hash);
                 match stamp {
                     Some(stamp) if at.since(stamp) > idle_release => orphans.push(hash),
                     Some(_) => {}
@@ -2087,15 +2097,17 @@ impl<B: DownloadBackend> Inner<B> {
             orphans
         };
         for hash in orphans {
+            let Some(gate) = EvictionGate::close(self.live.clone(), hash) else {
+                continue;
+            };
             let still_orphan = {
                 let state = self.lock();
                 !state.entries.contains_key(&hash)
-                    && !state.ensures.contains_key(&hash)
-                    && state.readers.get(&hash).copied().unwrap_or(0) == 0
-                    && state.pending.get(&hash).copied().unwrap_or(0) == 0
-                    && !state.evictions.contains_key(&hash)
+                    && access_stamp(&state, hash)
+                        .is_some_and(|stamp| at.since(stamp) > idle_release)
             };
             if !still_orphan {
+                drop(gate);
                 continue;
             }
             match self.backend.remove(&BackendRef::new(hash), false).await {
@@ -2108,6 +2120,7 @@ impl<B: DownloadBackend> Inner<B> {
                 }
                 Err(error) => tracing::warn!(%error, "maintenance orphan"),
             }
+            drop(gate);
         }
         let entries = {
             let state = self.lock();
@@ -2334,9 +2347,9 @@ impl<B: DownloadBackend> Inner<B> {
         key: FileKey,
     ) -> PlayStream {
         let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY);
+        let (start, end) = range_bounds(&range);
         let inner = self.clone();
         self.spawn(async move {
-            let (start, end) = range_bounds(&range);
             let outcome = async {
                 handle.seek(SeekFrom::Start(start)).await?;
                 let mut remaining = end - start + 1;
@@ -2351,10 +2364,9 @@ impl<B: DownloadBackend> Inner<B> {
                     let take = CHUNK.min(remaining as usize);
                     let slice = &mut buffer[..take];
                     handle.read_exact(slice).await?;
-                    if sender
-                        .send(Ok(axum::body::Bytes::copy_from_slice(slice)))
+                    if !inner
+                        .send_chunk(&sender, Ok(axum::body::Bytes::copy_from_slice(slice)))
                         .await
-                        .is_err()
                     {
                         return Ok(());
                     }
@@ -2364,12 +2376,12 @@ impl<B: DownloadBackend> Inner<B> {
             }
             .await;
             if let Err(error) = outcome {
-                let _ = sender.send(Err(error)).await;
+                let _ = inner.send_chunk(&sender, Err(error)).await;
             }
             drop(guard);
             inner.touch_after_stream(key).await;
         });
-        PlayStream { rx: receiver }
+        PlayStream::new(receiver, end - start + 1)
     }
 
     fn spawn_backend_producer(
@@ -2382,6 +2394,7 @@ impl<B: DownloadBackend> Inner<B> {
         guard: ReadGuard,
     ) -> PlayStream {
         let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY);
+        let (start, end) = range_bounds(&range);
         let inner = self.clone();
         self.spawn(async move {
             inner
@@ -2389,7 +2402,7 @@ impl<B: DownloadBackend> Inner<B> {
                 .await;
             drop(guard);
         });
-        PlayStream { rx: receiver }
+        PlayStream::new(receiver, end - start + 1)
     }
 
     async fn backend_producer(
@@ -2412,8 +2425,8 @@ impl<B: DownloadBackend> Inner<B> {
                 return;
             }
             if self.closing() {
-                let _ = sender
-                    .send(Err(std::io::Error::other("shutting down")))
+                let _ = self
+                    .send_chunk(&sender, Err(std::io::Error::other("shutting down")))
                     .await;
                 return;
             }
@@ -2431,14 +2444,14 @@ impl<B: DownloadBackend> Inner<B> {
                     Ok(Availability::Opaque { done: false }) => available = 0,
                     Err(BackendError::NotFound) => {
                         self.clear_ready(hash);
-                        let _ = sender
-                            .send(Err(std::io::Error::other("torrent stopped")))
+                        let _ = self
+                            .send_chunk(&sender, Err(std::io::Error::other("torrent stopped")))
                             .await;
                         return;
                     }
                     Err(error) => {
-                        let _ = sender
-                            .send(Err(std::io::Error::other(error.to_string())))
+                        let _ = self
+                            .send_chunk(&sender, Err(std::io::Error::other(error.to_string())))
                             .await;
                         return;
                     }
@@ -2487,13 +2500,12 @@ impl<B: DownloadBackend> Inner<B> {
             }
             .await;
             if let Err(error) = read {
-                let _ = sender.send(Err(error)).await;
+                let _ = self.send_chunk(&sender, Err(error)).await;
                 return;
             }
-            if sender
-                .send(Ok(axum::body::Bytes::from(buffer)))
+            if !self
+                .send_chunk(&sender, Ok(axum::body::Bytes::from(buffer)))
                 .await
-                .is_err()
             {
                 return;
             }
@@ -2522,21 +2534,21 @@ impl<B: DownloadBackend> Inner<B> {
                 None => match self.backend.locate(reference, chosen).await {
                     Ok(Locator::LocalPath(found)) => found,
                     Ok(Locator::Http(_) | Locator::Redirect(_)) => {
-                        let _ = sender
-                            .send(Err(std::io::Error::other("unsupported locator")))
+                        let _ = self
+                            .send_chunk(sender, Err(std::io::Error::other("unsupported locator")))
                             .await;
                         return Err(());
                     }
                     Err(BackendError::NotFound) => {
                         self.clear_ready(hash);
-                        let _ = sender
-                            .send(Err(std::io::Error::other("torrent stopped")))
+                        let _ = self
+                            .send_chunk(sender, Err(std::io::Error::other("torrent stopped")))
                             .await;
                         return Err(());
                     }
                     Err(error) => {
-                        let _ = sender
-                            .send(Err(std::io::Error::other(error.to_string())))
+                        let _ = self
+                            .send_chunk(sender, Err(std::io::Error::other(error.to_string())))
                             .await;
                         return Err(());
                     }
@@ -2545,18 +2557,20 @@ impl<B: DownloadBackend> Inner<B> {
             match open_contained(self.cache_dir(), hash, &path, None).await {
                 Ok(Some(file)) => return Ok(file),
                 Ok(None) => {
-                    let _ = sender.send(Err(std::io::Error::other("unsafe path"))).await;
+                    let _ = self
+                        .send_chunk(sender, Err(std::io::Error::other("unsafe path")))
+                        .await;
                     return Err(());
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    let _ = sender.send(Err(error)).await;
+                    let _ = self.send_chunk(sender, Err(error)).await;
                     return Err(());
                 }
             }
             if !{ self.lock().entries.contains_key(&hash) } {
-                let _ = sender
-                    .send(Err(std::io::Error::other("torrent stopped")))
+                let _ = self
+                    .send_chunk(sender, Err(std::io::Error::other("torrent stopped")))
                     .await;
                 return Err(());
             }
@@ -2763,6 +2777,20 @@ impl PlayBody {
 
 pub struct PlayStream {
     rx: mpsc::Receiver<Chunk>,
+    expected: u64,
+    delivered: u64,
+    failed: bool,
+}
+
+impl PlayStream {
+    fn new(rx: mpsc::Receiver<Chunk>, expected: u64) -> Self {
+        Self {
+            rx,
+            expected,
+            delivered: 0,
+            failed: false,
+        }
+    }
 }
 
 impl HttpBody for PlayStream {
@@ -2770,12 +2798,25 @@ impl HttpBody for PlayStream {
     type Error = std::io::Error;
 
     fn poll_frame(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(Ok(data))) => Poll::Ready(Some(Ok(Frame::data(data)))),
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error))),
+        let this = self.get_mut();
+        match this.rx.poll_recv(cx) {
+            Poll::Ready(Some(Ok(data))) => {
+                this.delivered += data.len() as u64;
+                Poll::Ready(Some(Ok(Frame::data(data))))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                this.failed = true;
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) if !this.failed && this.delivered < this.expected => {
+                this.failed = true;
+                Poll::Ready(Some(Err(std::io::Error::other(
+                    "stream ended before its declared length",
+                ))))
+            }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }

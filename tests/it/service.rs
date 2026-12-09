@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use axum::http::Method;
+use axum::http::{Method, StatusCode};
 use stremio_debrief::addons::Addons;
 use stremio_debrief::backend::BackendError;
 use stremio_debrief::config::Config;
@@ -97,6 +97,10 @@ async fn start_seeded(
     Debrief::start_with_disk(config, store, addons, backend, disk as Arc<dyn FreeSpace>)
         .await
         .unwrap()
+}
+
+fn hash(tag: u8) -> InfoHash {
+    format!("{tag:02x}").repeat(20).parse().unwrap()
 }
 
 fn episode(series: &str, season: u32, number: u32) -> Episode {
@@ -389,8 +393,11 @@ async fn shutdown_is_bounded_with_a_stuck_mutation() {
         async move { debrief.pause(hash).await }
     });
     wait_until(|| handle.call_count(FakeMethod::Stop) >= 1).await;
-    let drained = tokio::time::timeout(Duration::from_secs(2), debrief.shutdown()).await;
-    assert!(drained.is_ok(), "shutdown must stay bounded");
+    let drained = tokio::time::timeout(Duration::from_secs(12), debrief.shutdown()).await;
+    assert!(
+        drained.is_ok(),
+        "shutdown is bounded by 5 s drain + 1 s abort drain + 5 s mutation wait"
+    );
     gate.release();
     let _ = pause.await;
     debrief.shutdown().await;
@@ -933,4 +940,237 @@ async fn no_mutation_spawns_after_shutdown() {
     let result = debrief.pause(hash).await;
     assert!(matches!(result, Err(ServiceError::Stopped)));
     assert_eq!(handle.stop_calls(hash), 0);
+}
+
+#[tokio::test]
+async fn shutdown_does_not_abort_a_blocked_store_write() {
+    let cache = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let built = TorrentBuilder::new("slow")
+        .file("slow/a.mp4", content(30, 20_000))
+        .build();
+    let backend = FakeBackend::new(cache.path());
+    let handle = backend.handle();
+    let hash = seed_backend(&handle, &built);
+    let paused = entry(
+        hash,
+        cached(
+            0,
+            "slow/a.mp4",
+            file_len(&built, 0),
+            movie(),
+            Intent::Playback,
+            FileProgress::Complete,
+        ),
+    )
+    .pause();
+    let debrief = Arc::new(
+        start_seeded(
+            cache.path(),
+            state.path(),
+            backend,
+            disk(u64::MAX / 2),
+            serde_json::json!({}),
+            vec![paused],
+            None,
+        )
+        .await,
+    );
+    let db = state.path().join("state.db");
+    let blocker = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&db)
+                .busy_timeout(Duration::from_secs(10)),
+        )
+        .await
+        .unwrap();
+    let mut connection = blocker.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+
+    let evict = tokio::spawn({
+        let debrief = debrief.clone();
+        async move { debrief.evict(hash).await }
+    });
+    for _ in 0..1000 {
+        if debrief.downloads().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let shutdown = tokio::spawn({
+        let debrief = debrief.clone();
+        async move { debrief.shutdown().await }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    sqlx::query("ROLLBACK")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    drop(connection);
+    tokio::time::timeout(Duration::from_secs(10), shutdown)
+        .await
+        .expect("shutdown finishes once the store is free")
+        .unwrap();
+    let _ = evict.await;
+    assert!(handle.status_of(hash).is_none());
+    let store = Store::open(&db).await.unwrap();
+    assert!(store.load_torrents().await.unwrap().is_empty());
+    assert!(
+        !state
+            .path()
+            .join("torrents")
+            .join(format!("{hash}.torrent"))
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn admission_survives_a_failed_eviction() {
+    let cache = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let wanted = TorrentBuilder::new("wanted")
+        .file("wanted/w.mp4", content(31, 20_000))
+        .build();
+    let backend = FakeBackend::new(cache.path());
+    let handle = backend.handle();
+    let wanted_hash = seed_backend(&handle, &wanted);
+    let a = hash(0xa1);
+    let b = hash(0xb2);
+    let victim = |hash: InfoHash, tag: i64| {
+        entry(
+            hash,
+            CachedFile {
+                last_access: Timestamp::from_millis(tag),
+                ..cached(
+                    0,
+                    "victim/v.mp4",
+                    ByteLen::new(20_000).unwrap(),
+                    movie(),
+                    Intent::Playback,
+                    FileProgress::Complete,
+                )
+            },
+        )
+    };
+    let debrief = start_seeded(
+        cache.path(),
+        state.path(),
+        backend,
+        disk(u64::MAX / 2),
+        serde_json::json!({ "maxCacheBytes": 50_000 }),
+        vec![victim(a, 1), victim(b, 2)],
+        None,
+    )
+    .await;
+    handle.fail_next(
+        FakeMethod::Remove,
+        BackendError::Unavailable("remove failed".into()),
+    );
+    let response = debrief
+        .open(
+            descriptor(wanted_hash, 0, movie()),
+            Some("bytes=0-0"),
+            Method::GET,
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status, StatusCode::PARTIAL_CONTENT);
+    drop(response.body);
+    let items = debrief.downloads().await;
+    assert!(items.iter().any(|item| item.info_hash == wanted_hash));
+    assert!(items.iter().any(|item| item.info_hash == a));
+    assert!(!items.iter().any(|item| item.info_hash == b));
+    debrief.shutdown().await;
+}
+
+#[tokio::test]
+async fn truncated_stream_ends_with_an_error() {
+    let cache = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let source = content(32, 2 * 1024 * 1024);
+    let built = TorrentBuilder::new("big")
+        .piece_len(16 * 1024)
+        .file("big/video.mp4", source)
+        .build();
+    let backend = FakeBackend::new(cache.path());
+    let handle = backend.handle();
+    let hash = seed_backend(&handle, &built);
+    let debrief = start(
+        cache.path(),
+        state.path(),
+        backend,
+        disk(u64::MAX / 2),
+        serde_json::json!({}),
+    )
+    .await;
+    let response = debrief
+        .open(descriptor(hash, 0, movie()), None, Method::GET)
+        .await
+        .unwrap();
+    let body = response.body;
+    handle.arrive_all(hash);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = tokio::time::Instant::now();
+    debrief.shutdown().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the producer notices shutdown while blocked in send"
+    );
+    let PlayBody::Stream(stream) = body else {
+        panic!("a GET streams");
+    };
+    let collected = axum::body::to_bytes(axum::body::Body::new(stream), usize::MAX).await;
+    assert!(
+        collected.is_err(),
+        "an unpolled stream cut short must not look complete"
+    );
+}
+
+#[tokio::test]
+async fn get_during_orphan_reclaim_is_not_stopped() {
+    let cache = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let built = TorrentBuilder::new("orphan")
+        .file("orphan/a.mp4", content(33, 20_000))
+        .build();
+    let backend = FakeBackend::new(cache.path());
+    let handle = backend.handle();
+    let hash = seed_backend(&handle, &built);
+    let debrief = Arc::new(
+        start(
+            cache.path(),
+            state.path(),
+            backend,
+            disk(u64::MAX / 2),
+            serde_json::json!({ "idleReleaseMs": 1, "maintenanceIntervalMs": 20 }),
+        )
+        .await,
+    );
+    let gate = handle.hold_remove(hash);
+    debrief
+        .open(descriptor(hash, 0, movie()), None, Method::HEAD)
+        .await
+        .unwrap();
+    wait_until(|| handle.call_count(FakeMethod::Remove) >= 1).await;
+    let play = tokio::spawn({
+        let debrief = debrief.clone();
+        async move {
+            debrief
+                .open(descriptor(hash, 0, movie()), None, Method::GET)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    gate.release();
+    match play.await.unwrap() {
+        Ok(_) => {}
+        Err(ServiceError::EvictBusy) => {}
+        Err(other) => panic!("a play during an orphan reclaim must not get {other}"),
+    }
+    debrief.shutdown().await;
 }
