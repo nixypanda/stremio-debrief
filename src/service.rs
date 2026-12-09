@@ -893,7 +893,7 @@ impl<B: DownloadBackend> Inner<B> {
                 (state.refs.get(&hash), state.layouts.get(&hash))
             {
                 return Ok(Ready {
-                    reference: reference.clone(),
+                    reference: *reference,
                     layout: layout.clone(),
                 });
             }
@@ -961,7 +961,7 @@ impl<B: DownloadBackend> Inner<B> {
             .map_err(EnsureFailure::from)?;
         {
             let mut state = self.lock();
-            state.refs.insert(hash, reference.clone());
+            state.refs.insert(hash, reference);
             state.live_access.insert(hash, now());
         }
         let mut delay = if from_magnet {
