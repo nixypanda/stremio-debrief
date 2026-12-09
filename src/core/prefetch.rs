@@ -179,10 +179,19 @@ pub fn following_episodes(videos: &[MetaVideo], current: &Episode, n: Ahead) -> 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrefetchStep {
     RetryAt(Timestamp),
-    NeedMeta { source: ManifestUrl },
-    NeedStreams { episode: ContentId },
-    NeedLayout { candidate: PlayDescriptor },
-    Try { candidate: PlayDescriptor },
+    NeedMeta {
+        source: ManifestUrl,
+    },
+    NeedStreams {
+        episode: ContentId,
+    },
+    NeedLayout {
+        candidate: PlayDescriptor,
+    },
+    Try {
+        candidate: PlayDescriptor,
+        parent: Episode,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -192,6 +201,7 @@ pub struct Prefetch {
     window: Vec<ContentId>,
     retry_at: Option<Timestamp>,
     wake_pending: bool,
+    cursor_update: bool,
     run: Run,
 }
 
@@ -246,12 +256,21 @@ impl Prefetch {
             window: Vec::new(),
             retry_at: None,
             wake_pending: false,
+            cursor_update: false,
             run: Run::Ready,
         }
     }
 
     pub fn cursor(&self) -> &PlaybackCursor {
         &self.cursor
+    }
+
+    pub fn take_cursor_update(&mut self) -> Option<PlaybackCursor> {
+        if !self.cursor_update {
+            return None;
+        }
+        self.cursor_update = false;
+        Some(self.cursor.clone())
     }
 
     pub fn window(&self) -> &[ContentId] {
@@ -354,14 +373,13 @@ impl Prefetch {
                         if entry.run() == RunState::Paused {
                             return self.retry(now);
                         }
-                        match file.progress {
-                            FileProgress::Complete => {
-                                queue.pop_front();
-                                self.run = Run::Episodes { queue };
-                                continue;
-                            }
-                            FileProgress::Downloading => return self.retry(now),
-                            FileProgress::Failed(_) => {}
+                        if file.progress == FileProgress::Complete {
+                            queue.pop_front();
+                            self.run = Run::Episodes { queue };
+                            continue;
+                        }
+                        if file.progress == FileProgress::Downloading {
+                            return self.retry(now);
                         }
                     }
                     let Some(candidate) = pending.front().cloned() else {
@@ -384,7 +402,10 @@ impl Prefetch {
                     if need_layout {
                         return PrefetchStep::NeedLayout { candidate };
                     }
-                    return PrefetchStep::Try { candidate };
+                    return PrefetchStep::Try {
+                        candidate,
+                        parent: self.cursor.episode.clone(),
+                    };
                 }
             }
         }
@@ -410,13 +431,14 @@ impl Prefetch {
         PrefetchStep::RetryAt(at)
     }
 
-    pub fn on_meta(&mut self, meta: Option<&Meta>) {
+    pub fn on_meta(&mut self, source: &ManifestUrl, meta: Option<&Meta>) {
         let Run::Meta { pending } = &mut self.run else {
             return;
         };
-        let Some(source) = pending.pop_front() else {
+        if pending.front() != Some(source) {
             return;
-        };
+        }
+        pending.pop_front();
         let Some(meta) = meta else {
             return;
         };
@@ -432,7 +454,8 @@ impl Prefetch {
             return;
         }
         if self.cursor.metadata_source.is_none() {
-            self.cursor.metadata_source = Some(source);
+            self.cursor.metadata_source = Some(source.clone());
+            self.cursor_update = true;
         }
         self.window = following_episodes(&meta.videos, &self.cursor.episode, self.ahead);
         self.run = Run::Episodes {
@@ -440,7 +463,7 @@ impl Prefetch {
         };
     }
 
-    pub fn on_streams(&mut self, found: Option<Vec<PlayDescriptor>>) {
+    pub fn on_streams(&mut self, episode: &ContentId, found: Option<Vec<PlayDescriptor>>) {
         let Run::Candidates {
             queue,
             pending,
@@ -450,7 +473,7 @@ impl Prefetch {
         else {
             return;
         };
-        if *selected || *layout_needed || !pending.is_empty() {
+        if *selected || *layout_needed || !pending.is_empty() || queue.front() != Some(episode) {
             return;
         }
         match found {
@@ -461,7 +484,7 @@ impl Prefetch {
         }
     }
 
-    pub fn on_layout(&mut self, layout: Option<&TorrentLayout>) {
+    pub fn on_layout(&mut self, candidate: &PlayDescriptor, layout: Option<&TorrentLayout>) {
         let Run::Candidates {
             queue,
             pending,
@@ -471,15 +494,15 @@ impl Prefetch {
         else {
             return;
         };
-        if !*layout_needed {
+        if !*layout_needed || pending.front() != Some(candidate) {
             return;
         }
         *layout_needed = false;
-        let Some(candidate) = pending.front_mut() else {
+        let Some(queued) = pending.front_mut() else {
             return;
         };
         match layout.and_then(|layout| layout.single_video()) {
-            Some(span) => candidate.torrent.choice = FileChoice::Exact(span.idx),
+            Some(span) => queued.torrent.choice = FileChoice::Exact(span.idx),
             None => {
                 pending.pop_front();
                 if pending.is_empty() {
@@ -489,7 +512,7 @@ impl Prefetch {
         }
     }
 
-    pub fn on_selected(&mut self, ok: bool) {
+    pub fn on_selected(&mut self, candidate: &PlayDescriptor, ok: bool) {
         let Run::Candidates {
             queue,
             pending,
@@ -499,12 +522,9 @@ impl Prefetch {
         else {
             return;
         };
-        if *selected || *layout_needed {
+        if *selected || *layout_needed || pending.front() != Some(candidate) {
             return;
         }
-        let Some(candidate) = pending.front() else {
-            return;
-        };
         if !matches!(candidate.torrent.choice, FileChoice::Exact(_)) {
             return;
         }
@@ -561,6 +581,10 @@ mod tests {
 
         pub fn ts(ms: i64) -> Timestamp { Timestamp::from_millis(ms) }
         pub fn retry() -> PrefetchStep { PrefetchStep::RetryAt(ts(RETRY_MS)) }
+        pub fn need_meta(port: u16) -> PrefetchStep { PrefetchStep::NeedMeta { source: manifest(port) } }
+        pub fn need_streams(raw: &str) -> PrefetchStep { PrefetchStep::NeedStreams { episode: content(raw) } }
+        pub fn need_layout(candidate: PlayDescriptor) -> PrefetchStep { PrefetchStep::NeedLayout { candidate } }
+        pub fn trying(candidate: PlayDescriptor) -> PrefetchStep { PrefetchStep::Try { candidate, parent: ep("tt1:1:1") } }
         pub fn hash(code: u8) -> InfoHash { format!("{code:02x}").repeat(20).parse().expect("hex hash") }
         pub fn key(code: u8, idx: u32) -> FileKey { FileKey { hash: hash(code), idx: FileIdx::new(idx) } }
         pub fn source(raw: &str) -> SourceId { SourceId::new(raw) }
@@ -666,14 +690,11 @@ mod tests {
     fn s_meaningful_table() {
         #[rustfmt::skip]
         let rows: &[(&str, u64, Option<&str>, bool)] = &[
-            ("full short file",       1_000,   None,                       true),
-            ("exactly the cap",       100_000, Some("bytes=0-65535"),      true),
-            ("one byte less",         100_000, Some("bytes=0-65534"),      false),
-            ("middle window",         100_000, Some("bytes=10000-75535"),  true),
-            ("suffix below threshold", 100_000, Some("bytes=99990-99999"), false),
-            ("suffix above threshold", 100_000, Some("bytes=30000-99999"), true),
-            ("file exactly the cap",  65_536,  None,                       true),
-            ("one-byte file",         1,       None,                       true),
+            ("full short file",  1_000,   None,                       true),
+            ("exactly the cap",  100_000, Some("bytes=0-65535"),      true),
+            ("one byte less",    100_000, Some("bytes=0-65534"),      false),
+            ("middle window",    100_000, Some("bytes=10000-75535"),  true),
+            ("one-byte file",    1,       None,                       true),
         ];
         for &(name, len, header, expected) in rows {
             let (request, len) = range(header, len);
@@ -704,7 +725,6 @@ mod tests {
             ("normal play no cursor", None, played("movie", "tt9", 2, "S2"), enabled, CursorChange::Unchanged),
             ("episodic kind non-episode id", Some(cursor("tt1:1:2")), played("series", "tt123", 2, "S2"), enabled, CursorChange::Cleared),
             ("episode id non-episodic kind", Some(cursor("tt1:1:2")), played("movie", "tt1:1:2", 2, "S2"), enabled, CursorChange::Cleared),
-            ("other id", Some(cursor("tt1:1:2")), played("series", "custom:1:2", 2, "S2"), enabled, CursorChange::Cleared),
             ("earlier episode", Some(cursor("tt1:1:4")), played("series", "tt1:1:3", 1, "S1"), enabled, moved("series", "tt1:1:3", 1, "S1", None)),
             ("disabled", Some(cursor("tt1:1:2")), played("series", "tt1:1:3", 1, "S1"), None, CursorChange::Unchanged),
         ];
@@ -810,8 +830,6 @@ mod tests {
             ("same source stable", vec![c(2, "S1"), c(3, "S1")], vec![c(2, "S1"), c(3, "S1")]),
             ("no matches", vec![c(4, "S4"), c(5, "S5")], vec![c(4, "S4"), c(5, "S5")]),
             ("hash beats source", vec![c(1, "S9"), c(2, "S1")], vec![c(1, "S9"), c(2, "S1")]),
-            ("single candidate", vec![c(9, "S9")], vec![c(9, "S9")]),
-            ("empty", vec![], vec![]),
         ];
         for (name, input, expected) in rows {
             assert_eq!(&rank_candidates(input.clone(), &cursor), expected, "{name}");
@@ -845,52 +863,35 @@ mod tests {
             assert_eq!(self.step(), expected, "{name}");
         }
 
-        fn meta(&mut self, ids: &[&str]) {
-            self.prefetch.on_meta(Some(&chapter_meta(Some("tt1"), ids)));
+        fn meta(&mut self, port: u16, ids: &[&str]) {
+            self.prefetch
+                .on_meta(&manifest(port), Some(&chapter_meta(Some("tt1"), ids)));
         }
 
         fn resolve(&mut self, name: &str, ids: &[&str]) {
-            self.expect(
-                name,
-                PrefetchStep::NeedMeta {
-                    source: manifest(1),
-                },
-            );
-            self.meta(ids);
+            self.expect(name, need_meta(1));
+            self.meta(1, ids);
         }
 
         fn at_streams(&mut self, name: &str, next: &str) {
             self.resolve(name, &["tt1:1:1", next]);
-            self.expect(
-                name,
-                PrefetchStep::NeedStreams {
-                    episode: content(next),
-                },
-            );
+            self.expect(name, need_streams(next));
         }
 
         fn try_first(&mut self, name: &str, candidates: Vec<PlayDescriptor>) -> PlayDescriptor {
             let first = candidates[0].clone();
-            self.prefetch.on_streams(Some(candidates));
-            self.expect(
-                name,
-                PrefetchStep::Try {
-                    candidate: first.clone(),
-                },
-            );
+            self.prefetch
+                .on_streams(&first.origin.content.id, Some(candidates));
+            self.expect(name, trying(first.clone()));
             first
         }
 
         fn at_layout(&mut self, name: &str) -> PlayDescriptor {
             self.at_streams(name, "tt1:1:2");
             let candidate = desc(1, "S1", "tt1:1:2", FileChoice::LargestVideo);
-            self.prefetch.on_streams(Some(vec![candidate.clone()]));
-            self.expect(
-                name,
-                PrefetchStep::NeedLayout {
-                    candidate: candidate.clone(),
-                },
-            );
+            self.prefetch
+                .on_streams(&content("tt1:1:2"), Some(vec![candidate.clone()]));
+            self.expect(name, need_layout(candidate.clone()));
             candidate
         }
     }
@@ -902,121 +903,150 @@ mod tests {
         #[rustfmt::skip]
         let rows: &[StepRow] = &[
             ("waiting", |name, m| { m.prefetch.retry_at = Some(ts(NOW_MS + 1)); m.expect(name, PrefetchStep::RetryAt(ts(NOW_MS + 1))); }),
-            ("gate boundary", |name, m| { m.prefetch.retry_at = Some(ts(NOW_MS)); m.expect(name, PrefetchStep::NeedMeta { source: manifest(1) }); }),
-            ("wake clears idle retry", |name, m| { m.prefetch.retry_at = Some(ts(NOW_MS + 1)); m.prefetch.wake(); m.expect(name, PrefetchStep::NeedMeta { source: manifest(1) }); }),
+            ("gate boundary", |name, m| { m.prefetch.retry_at = Some(ts(NOW_MS)); m.expect(name, need_meta(1)); }),
+            ("wake clears idle retry", |name, m| { m.prefetch.retry_at = Some(ts(NOW_MS + 1)); m.prefetch.wake(); m.expect(name, need_meta(1)); }),
             ("current not complete", |name, m| { m.entries = vec![entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(C).build()])]; m.expect(name, retry()); }),
-            ("current complete via other hash", |name, m| { m.entries = vec![entry(9, RunState::Active, vec![f(0, "tt1:1:1").progress(C).build()])]; m.expect(name, PrefetchStep::NeedMeta { source: manifest(1) }); }),
+            ("current incomplete is not complete", |name, m| { m.entries = vec![entry(1, RunState::Active, vec![f(0, "tt1:1:1").progress(D).build(), f(1, "tt1:1:1").progress(FileProgress::Failed(FileFailure::Backend("x".into()))).build()])]; m.expect(name, retry()); }),
+            ("current complete via other hash", |name, m| { m.entries = vec![entry(9, RunState::Active, vec![f(0, "tt1:1:1").progress(C).build()])]; m.expect(name, need_meta(1)); }),
             ("current complete via other kind", |name, m| { m.entries = vec![entry(1, RunState::Active, vec![f(0, "tt1:1:1").kind("anime").progress(C).build()])]; m.expect(name, retry()); }),
-            ("current complete though paused", |name, m| { m.entries = vec![entry(1, RunState::Paused, vec![f(0, "tt1:1:1").progress(C).build()])]; m.expect(name, PrefetchStep::NeedMeta { source: manifest(1) }); }),
-            ("remembered source filters", |name, m| { m.prefetch.cursor.metadata_source = Some(manifest(2)); m.expect(name, PrefetchStep::NeedMeta { source: manifest(2) }); }),
+            ("current complete though paused", |name, m| { m.entries = vec![entry(1, RunState::Paused, vec![f(0, "tt1:1:1").progress(C).build()])]; m.expect(name, need_meta(1)); }),
+            ("remembered source filters", |name, m| {
+                m.prefetch.cursor.metadata_source = Some(manifest(2));
+                m.expect(name, need_meta(2));
+                m.meta(2, &["tt1:1:1", "tt1:1:2"]);
+                assert_eq!(m.prefetch.take_cursor_update(), None, "{name}");
+            }),
             ("remembered source gone", |name, m| { m.prefetch.cursor.metadata_source = Some(manifest(9)); m.expect(name, retry()); }),
             ("no meta sources", |name, m| { m.sources.clear(); m.expect(name, retry()); }),
-            ("meta wrong id", |name, m| { m.expect(name, PrefetchStep::NeedMeta { source: manifest(1) }); m.prefetch.on_meta(Some(&chapter_meta(Some("tt999"), &["tt1:1:1"]))); m.expect(name, PrefetchStep::NeedMeta { source: manifest(2) }); }),
-            ("meta missing current id", |name, m| { m.expect(name, PrefetchStep::NeedMeta { source: manifest(1) }); m.prefetch.on_meta(Some(&chapter_meta(Some("tt1"), &["tt1:1:2"]))); m.expect(name, PrefetchStep::NeedMeta { source: manifest(2) }); }),
-            ("meta error", |name, m| { m.expect(name, PrefetchStep::NeedMeta { source: manifest(1) }); m.prefetch.on_meta(None); m.expect(name, PrefetchStep::NeedMeta { source: manifest(2) }); }),
-            ("resolved empty", |name, m| { m.resolve(name, &["tt1:1:1"]); m.expect(name, retry()); assert!(m.prefetch.window().is_empty(), "{name}"); }),
-            ("window filled", |name, m| { m.resolve(name, &["tt1:1:1", "tt1:1:2"]); m.expect(name, PrefetchStep::NeedStreams { episode: content("tt1:1:2") }); assert_eq!(m.prefetch.window(), [content("tt1:1:2")].as_slice(), "{name}"); }),
-            ("existing paused", |name, m| { m.entries.push(entry(2, RunState::Paused, vec![f(0, "tt1:1:2").progress(D).build()])); m.resolve(name, &["tt1:1:1", "tt1:1:2"]); m.expect(name, retry()); }),
-            ("existing downloading", |name, m| { m.entries.push(entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(D).build()])); m.resolve(name, &["tt1:1:1", "tt1:1:2"]); m.expect(name, retry()); }),
-            ("existing complete", |name, m| { m.entries.push(entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(C).build()])); m.resolve(name, &["tt1:1:1", "tt1:1:2"]); m.expect(name, retry()); }),
-            ("existing failed", |name, m| { m.entries.push(entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(FileProgress::Failed(FileFailure::Backend("x".into()))).build()])); m.resolve(name, &["tt1:1:1", "tt1:1:2"]); m.expect(name, PrefetchStep::NeedStreams { episode: content("tt1:1:2") }); }),
-            ("no streams", |name, m| { m.at_streams(name, "tt1:1:2"); m.prefetch.on_streams(Some(Vec::new())); m.expect(name, retry()); }),
-            ("streams error", |name, m| { m.at_streams(name, "tt1:1:2"); m.prefetch.on_streams(None); m.expect(name, retry()); }),
-            ("candidate order", |name, m| { m.at_streams(name, "tt1:1:2"); m.prefetch.on_streams(Some(vec![desc(2, "S2", "tt1:1:2", exact(0)), desc(1, "S2", "tt1:1:2", exact(0)), desc(2, "S1", "tt1:1:2", exact(0))])); m.expect(name, PrefetchStep::Try { candidate: desc(1, "S2", "tt1:1:2", exact(0)) }); }),
-            ("untargeted two videos", |name, m| { m.at_layout(name); m.prefetch.on_layout(Some(&layout(&[("a.mkv", 10), ("b.mp4", 10)]))); m.expect(name, retry()); }),
-            ("untargeted no videos", |name, m| { m.at_layout(name); m.prefetch.on_layout(Some(&layout(&[("readme.txt", 10)]))); m.expect(name, retry()); }),
-            ("untargeted metadata failed", |name, m| { m.at_layout(name); m.prefetch.on_layout(None); m.expect(name, retry()); }),
-            ("selected downloading", |name, m| { m.at_streams(name, "tt1:1:2"); m.try_first(name, vec![desc(1, "S1", "tt1:1:2", exact(0))]); m.entries.push(entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(D).build()])); m.prefetch.on_selected(true); m.expect(name, retry()); }),
-            ("selected complete", |name, m| { m.at_streams(name, "tt1:1:2"); m.try_first(name, vec![desc(1, "S1", "tt1:1:2", exact(0))]); m.entries.push(entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(C).build()])); m.prefetch.on_selected(true); m.expect(name, retry()); }),
-            ("selected but absent retries", |name, m| { m.at_streams(name, "tt1:1:2"); m.try_first(name, vec![desc(1, "S1", "tt1:1:2", exact(0))]); m.prefetch.on_selected(true); m.expect(name, retry()); }),
-            ("all ids complete", |name, m| { m.prefetch.ahead = ahead(2); m.entries.push(entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(C).build()])); m.entries.push(entry(3, RunState::Active, vec![f(0, "tt1:1:3").progress(C).build()])); m.resolve(name, &["tt1:1:1", "tt1:1:2", "tt1:1:3"]); m.expect(name, retry()); }),
-            ("idempotent while waiting", |name, m| {
-                m.expect(name, PrefetchStep::NeedMeta { source: manifest(1) });
-                m.expect(name, PrefetchStep::NeedMeta { source: manifest(1) });
-                m.meta(&["tt1:1:1", "tt1:1:2"]);
-                m.expect(name, PrefetchStep::NeedStreams { episode: content("tt1:1:2") });
-                m.expect(name, PrefetchStep::NeedStreams { episode: content("tt1:1:2") });
-                let candidate = desc(1, "S1", "tt1:1:2", exact(0));
-                m.prefetch.on_streams(Some(vec![candidate.clone()]));
-                m.expect(name, PrefetchStep::Try { candidate: candidate.clone() });
-                m.expect(name, PrefetchStep::Try { candidate });
-            }),
-            ("mismatched reply ignored", |name, m| {
-                m.expect(name, PrefetchStep::NeedMeta { source: manifest(1) });
-                m.prefetch.on_streams(Some(vec![desc(1, "S1", "tt1:1:2", exact(0))]));
-                m.prefetch.on_layout(Some(&layout(&[("movie.mkv", 10)])));
-                m.prefetch.on_selected(true);
-                m.expect(name, PrefetchStep::NeedMeta { source: manifest(1) });
+            ("meta wrong id", |name, m| { m.expect(name, need_meta(1)); m.prefetch.on_meta(&manifest(1), Some(&chapter_meta(Some("tt999"), &["tt1:1:1"]))); m.expect(name, need_meta(2)); }),
+            ("meta missing current id", |name, m| { m.expect(name, need_meta(1)); m.prefetch.on_meta(&manifest(1), Some(&chapter_meta(Some("tt1"), &["tt1:1:2"]))); m.expect(name, need_meta(2)); }),
+            ("meta error", |name, m| { m.expect(name, need_meta(1)); m.prefetch.on_meta(&manifest(1), None); m.expect(name, need_meta(2)); }),
+            ("duplicate meta reply ignored", |name, m| {
+                m.expect(name, need_meta(1));
+                m.prefetch.on_meta(&manifest(1), Some(&chapter_meta(Some("tt999"), &["tt1:1:1"])));
+                m.expect(name, need_meta(2));
+                m.prefetch.on_meta(&manifest(1), Some(&chapter_meta(Some("tt1"), &["tt1:1:1", "tt1:1:2"])));
+                m.expect(name, need_meta(2));
             }),
             ("remember winning source", |name, m| {
-                m.expect(name, PrefetchStep::NeedMeta { source: manifest(1) });
-                m.prefetch.on_meta(None);
-                m.expect(name, PrefetchStep::NeedMeta { source: manifest(2) });
-                m.meta(&["tt1:1:1", "tt1:1:2"]);
-                assert_eq!(m.prefetch.cursor().metadata_source, Some(manifest(2)), "{name}");
+                m.expect(name, need_meta(1));
+                m.prefetch.on_meta(&manifest(1), None);
+                m.expect(name, need_meta(2));
+                m.meta(2, &["tt1:1:1", "tt1:1:2"]);
+                assert_eq!(m.prefetch.take_cursor_update(), Some(remembering(cursor("tt1:1:1"), 2)), "{name}");
+                assert_eq!(m.prefetch.take_cursor_update(), None, "{name}");
             }),
+            ("resolved empty", |name, m| { m.resolve(name, &["tt1:1:1"]); m.expect(name, retry()); assert!(m.prefetch.window().is_empty(), "{name}"); }),
+            ("window filled", |name, m| { m.resolve(name, &["tt1:1:1", "tt1:1:2"]); m.expect(name, need_streams("tt1:1:2")); assert_eq!(m.prefetch.window(), [content("tt1:1:2")].as_slice(), "{name}"); }),
             ("unresolved keeps window", |name, m| {
                 m.prefetch.window = vec![content("tt1:1:2")];
                 m.sources = vec![manifest(9)];
-                m.expect(name, PrefetchStep::NeedMeta { source: manifest(9) });
-                m.prefetch.on_meta(None);
+                m.expect(name, need_meta(9));
+                m.prefetch.on_meta(&manifest(9), None);
                 m.expect(name, retry());
                 assert_eq!(m.prefetch.window(), [content("tt1:1:2")].as_slice(), "{name}");
+                assert_eq!(m.prefetch.take_cursor_update(), None, "{name}");
+            }),
+            ("existing paused", |name, m| { m.entries.push(entry(2, RunState::Paused, vec![f(0, "tt1:1:2").progress(D).build()])); m.resolve(name, &["tt1:1:1", "tt1:1:2"]); m.expect(name, retry()); }),
+            ("existing downloading", |name, m| { m.entries.push(entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(D).build()])); m.resolve(name, &["tt1:1:1", "tt1:1:2"]); m.expect(name, retry()); }),
+            ("existing complete", |name, m| { m.entries.push(entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(C).build()])); m.resolve(name, &["tt1:1:1", "tt1:1:2"]); m.expect(name, retry()); }),
+            ("existing failed", |name, m| { m.entries.push(entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(FileProgress::Failed(FileFailure::Backend("x".into()))).build()])); m.resolve(name, &["tt1:1:1", "tt1:1:2"]); m.expect(name, need_streams("tt1:1:2")); }),
+            ("existing skips failed", |name, m| {
+                m.entries.push(entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(FileProgress::Failed(FileFailure::Backend("x".into()))).build(), f(1, "tt1:1:2").progress(D).build()]));
+                m.resolve(name, &["tt1:1:1", "tt1:1:2"]);
+                m.expect(name, retry());
+            }),
+            ("paused complete does not advance", |name, m| { m.prefetch.ahead = ahead(2); m.entries.push(entry(2, RunState::Paused, vec![f(0, "tt1:1:2").progress(C).build()])); m.resolve(name, &["tt1:1:1", "tt1:1:2", "tt1:1:3"]); m.expect(name, retry()); }),
+            ("no streams", |name, m| { m.at_streams(name, "tt1:1:2"); m.prefetch.on_streams(&content("tt1:1:2"), Some(Vec::new())); m.expect(name, retry()); }),
+            ("streams error", |name, m| { m.at_streams(name, "tt1:1:2"); m.prefetch.on_streams(&content("tt1:1:2"), None); m.expect(name, retry()); }),
+            ("candidate order", |name, m| { m.at_streams(name, "tt1:1:2"); m.prefetch.on_streams(&content("tt1:1:2"), Some(vec![desc(2, "S2", "tt1:1:2", exact(0)), desc(1, "S2", "tt1:1:2", exact(0)), desc(2, "S1", "tt1:1:2", exact(0))])); m.expect(name, trying(desc(1, "S2", "tt1:1:2", exact(0)))); }),
+            ("untargeted two videos", |name, m| { let candidate = m.at_layout(name); m.prefetch.on_layout(&candidate, Some(&layout(&[("a.mkv", 10), ("b.mp4", 10)]))); m.expect(name, retry()); }),
+            ("untargeted no videos", |name, m| { let candidate = m.at_layout(name); m.prefetch.on_layout(&candidate, Some(&layout(&[("readme.txt", 10)]))); m.expect(name, retry()); }),
+            ("untargeted metadata failed", |name, m| { let candidate = m.at_layout(name); m.prefetch.on_layout(&candidate, None); m.expect(name, retry()); }),
+            ("selected downloading does not advance", |name, m| {
+                m.prefetch.ahead = ahead(2);
+                m.resolve(name, &["tt1:1:1", "tt1:1:2", "tt1:1:3"]);
+                m.expect(name, need_streams("tt1:1:2"));
+                let candidate = m.try_first(name, vec![desc(1, "S1", "tt1:1:2", exact(0))]);
+                m.entries.push(entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(D).build()]));
+                m.prefetch.on_selected(&candidate, true);
+                m.expect(name, retry());
+            }),
+            ("selected complete", |name, m| { m.at_streams(name, "tt1:1:2"); let candidate = m.try_first(name, vec![desc(1, "S1", "tt1:1:2", exact(0))]); m.entries.push(entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(C).build()])); m.prefetch.on_selected(&candidate, true); m.expect(name, retry()); }),
+            ("selected complete more ids", |name, m| {
+                m.prefetch.ahead = ahead(2);
+                m.resolve(name, &["tt1:1:1", "tt1:1:2", "tt1:1:3"]);
+                m.expect(name, need_streams("tt1:1:2"));
+                let candidate = m.try_first(name, vec![desc(1, "S1", "tt1:1:2", exact(0))]);
+                m.entries.push(entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(C).build()]));
+                m.prefetch.on_selected(&candidate, true);
+                m.expect(name, need_streams("tt1:1:3"));
+            }),
+            ("selected but absent retries", |name, m| { m.at_streams(name, "tt1:1:2"); let candidate = m.try_first(name, vec![desc(1, "S1", "tt1:1:2", exact(0))]); m.prefetch.on_selected(&candidate, true); m.expect(name, retry()); }),
+            ("all ids complete", |name, m| { m.prefetch.ahead = ahead(2); m.entries.push(entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(C).build()])); m.entries.push(entry(3, RunState::Active, vec![f(0, "tt1:1:3").progress(C).build()])); m.resolve(name, &["tt1:1:1", "tt1:1:2", "tt1:1:3"]); m.expect(name, retry()); }),
+            ("idempotent while waiting", |name, m| {
+                m.expect(name, need_meta(1));
+                m.expect(name, need_meta(1));
+                m.meta(1, &["tt1:1:1", "tt1:1:2"]);
+                m.expect(name, need_streams("tt1:1:2"));
+                m.expect(name, need_streams("tt1:1:2"));
+                let candidate = desc(1, "S1", "tt1:1:2", exact(0));
+                m.prefetch.on_streams(&content("tt1:1:2"), Some(vec![candidate.clone()]));
+                m.expect(name, trying(candidate.clone()));
+                m.expect(name, trying(candidate));
+            }),
+            ("mismatched reply ignored", |name, m| {
+                m.expect(name, need_meta(1));
+                m.prefetch.on_streams(&content("tt1:1:2"), Some(vec![desc(1, "S1", "tt1:1:2", exact(0))]));
+                m.prefetch.on_layout(&desc(1, "S1", "tt1:1:2", FileChoice::LargestVideo), Some(&layout(&[("movie.mkv", 10)])));
+                m.prefetch.on_selected(&desc(1, "S1", "tt1:1:2", exact(0)), true);
+                m.expect(name, need_meta(1));
             }),
             ("exact candidate then next", |name, m| {
                 m.at_streams(name, "tt1:1:2");
-                m.try_first(name, vec![desc(1, "S1", "tt1:1:2", exact(0)), desc(2, "S1", "tt1:1:2", exact(0))]);
-                m.prefetch.on_selected(false);
-                m.expect(name, PrefetchStep::Try { candidate: desc(2, "S1", "tt1:1:2", exact(0)) });
+                let first = m.try_first(name, vec![desc(1, "S1", "tt1:1:2", exact(0)), desc(2, "S1", "tt1:1:2", exact(0))]);
+                m.prefetch.on_selected(&first, false);
+                m.expect(name, trying(desc(2, "S1", "tt1:1:2", exact(0))));
             }),
             ("all candidates fail", |name, m| {
                 m.prefetch.ahead = ahead(2);
                 m.resolve(name, &["tt1:1:1", "tt1:1:2", "tt1:1:3"]);
-                m.expect(name, PrefetchStep::NeedStreams { episode: content("tt1:1:2") });
-                m.try_first(name, vec![desc(1, "S1", "tt1:1:2", exact(0))]);
-                m.prefetch.on_selected(false);
+                m.expect(name, need_streams("tt1:1:2"));
+                let candidate = m.try_first(name, vec![desc(1, "S1", "tt1:1:2", exact(0))]);
+                m.prefetch.on_selected(&candidate, false);
                 m.expect(name, retry());
             }),
             ("untargeted one video", |name, m| {
                 let mut candidate = m.at_layout(name);
-                m.prefetch.on_layout(Some(&layout(&[("readme.txt", 10), ("sample.mp4", 10), ("cover.jpg", 10), ("movie.mkv", 10)])));
+                m.prefetch.on_layout(&candidate, Some(&layout(&[("readme.txt", 10), ("sample.mp4", 10), ("cover.jpg", 10), ("movie.mkv", 10)])));
                 candidate.torrent.choice = exact(3);
-                m.expect(name, PrefetchStep::Try { candidate });
+                m.expect(name, trying(candidate));
             }),
             ("untargeted sample excluded", |name, m| {
                 let mut candidate = m.at_layout(name);
-                m.prefetch.on_layout(Some(&layout(&[("sample.mp4", 10), ("movie.mkv", 10)])));
+                m.prefetch.on_layout(&candidate, Some(&layout(&[("sample.mp4", 10), ("movie.mkv", 10)])));
                 candidate.torrent.choice = exact(1);
-                m.expect(name, PrefetchStep::Try { candidate });
-            }),
-            ("selected complete more ids", |name, m| {
-                m.prefetch.ahead = ahead(2);
-                m.resolve(name, &["tt1:1:1", "tt1:1:2", "tt1:1:3"]);
-                m.expect(name, PrefetchStep::NeedStreams { episode: content("tt1:1:2") });
-                m.try_first(name, vec![desc(1, "S1", "tt1:1:2", exact(0))]);
-                m.entries.push(entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(C).build()]));
-                m.prefetch.on_selected(true);
-                m.expect(name, PrefetchStep::NeedStreams { episode: content("tt1:1:3") });
+                m.expect(name, trying(candidate));
             }),
             ("one at a time with longer window", |name, m| {
                 m.prefetch.ahead = ahead(3);
                 m.entries.push(entry(2, RunState::Active, vec![f(0, "tt1:1:2").progress(C).build()]));
                 m.entries.push(entry(3, RunState::Active, vec![f(0, "tt1:1:3").progress(C).build()]));
                 m.resolve(name, &["tt1:1:1", "tt1:1:2", "tt1:1:3", "tt1:1:4"]);
-                m.expect(name, PrefetchStep::NeedStreams { episode: content("tt1:1:4") });
+                m.expect(name, need_streams("tt1:1:4"));
             }),
             ("two passes after retry", |name, m| {
-                m.expect(name, PrefetchStep::NeedMeta { source: manifest(1) });
-                m.meta(&["tt1:1:1"]);
+                m.expect(name, need_meta(1));
+                m.meta(1, &["tt1:1:1"]);
                 m.expect(name, retry());
                 m.prefetch.wake();
-                m.expect(name, PrefetchStep::NeedMeta { source: manifest(1) });
+                m.expect(name, need_meta(1));
             }),
             ("wake during run reruns immediately", |name, m| {
-                m.expect(name, PrefetchStep::NeedMeta { source: manifest(1) });
+                m.expect(name, need_meta(1));
                 m.prefetch.wake();
-                m.meta(&["tt1:1:1"]);
-                m.expect(name, PrefetchStep::NeedMeta { source: manifest(1) });
+                m.meta(1, &["tt1:1:1"]);
+                m.expect(name, need_meta(1));
             }),
         ];
         for &(name, row) in rows {

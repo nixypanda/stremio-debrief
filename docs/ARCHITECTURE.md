@@ -561,31 +561,40 @@ pub fn following_episodes(videos: &[MetaVideo], current: &Episode, n: Ahead) -> 
 
 pub struct Prefetch {
     cursor: PlaybackCursor, ahead: Ahead, window: Vec<ContentId>,
-    retry_at: Option<Timestamp>, wake_pending: bool, run: Run,
+    retry_at: Option<Timestamp>, wake_pending: bool, cursor_update: bool, run: Run,
 }
 enum Run { Ready,
            Meta { pending: VecDeque<ManifestUrl> },
            Episodes { queue: VecDeque<ContentId> },
-           Candidates { queue: VecDeque<ContentId>, pending: VecDeque<PlayDescriptor>, layout_needed: bool } }
+           Candidates { queue: VecDeque<ContentId>, pending: VecDeque<PlayDescriptor>, layout_needed: bool, selected: bool } }
 pub enum PrefetchStep {
     RetryAt(Timestamp),
     NeedMeta { source: ManifestUrl },
     NeedStreams { episode: ContentId },
     NeedLayout { candidate: PlayDescriptor },
-    Try { candidate: PlayDescriptor },         // the shell ensures it with Intent::Prefetch
+    Try { candidate: PlayDescriptor, parent: Episode }, // the shell ensures it with Intent::Prefetch { parent }
 }
 impl Prefetch {
     pub fn new(cursor: PlaybackCursor, ahead: Ahead) -> Self;
-    pub fn cursor(&self) -> &PlaybackCursor;    // the shell persists it when metadata_source gets set
+    pub fn cursor(&self) -> &PlaybackCursor;
+    pub fn take_cursor_update(&mut self) -> Option<PlaybackCursor>; // Some once per change; the shell persists it
     pub fn window(&self) -> &[ContentId];       // feeds cache protection
     pub fn step(&mut self, entries: &[TorrentEntry], meta_sources: &[ManifestUrl], now: Timestamp) -> PrefetchStep;
-    pub fn on_meta(&mut self, meta: Option<&Meta>);                 // None = fetch failed
-    pub fn on_streams(&mut self, found: Option<Vec<PlayDescriptor>>); // ranks them; None = listing failed
-    pub fn on_layout(&mut self, layout: Option<&TorrentLayout>);    // exactly one video, else drop candidate
-    pub fn on_selected(&mut self, ok: bool);    // false → next candidate; true → re-check the same episode
+    pub fn on_meta(&mut self, source: &ManifestUrl, meta: Option<&Meta>);                 // None = fetch failed
+    pub fn on_streams(&mut self, episode: &ContentId, found: Option<Vec<PlayDescriptor>>); // ranks them; None = listing failed
+    pub fn on_layout(&mut self, candidate: &PlayDescriptor, layout: Option<&TorrentLayout>); // exactly one video, else drop candidate
+    pub fn on_selected(&mut self, candidate: &PlayDescriptor, ok: bool); // false → next candidate; true → re-check the same episode
     pub fn wake(&mut self);                    // Node: retryAt = 0, plus the wake flag when a run is in progress
 }
 ```
+
+Each reply carries the request it answers and is ignored unless that request
+is the outstanding one: a duplicate meta reply must not consume the next
+source, a stream listing is only accepted for the episode at the head of the
+run, a layout only for the candidate awaiting it, and a select result only for
+the candidate that was offered. `Candidates.selected` marks the id whose file
+was selected and is re-checked on the next step: Complete advances to the next
+id, anything else retries instead of selecting again.
 
 Invalid states are unrepresentable: a run is exactly one `Run` variant, and
 "disabled or no cursor" is `Option<Prefetch> = None` in the shell. A cursor
