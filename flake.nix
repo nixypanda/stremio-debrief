@@ -1,5 +1,5 @@
 {
-  description = "stremio-debrief";
+  description = "stremio-debrief: local torrent cache and HTTP streamer for Stremio";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -12,14 +12,7 @@
         "aarch64-linux"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-      aws-lc-system =
-        pkgs:
-        pkgs.runCommand "aws-lc-system" { } ''
-          mkdir -p $out/include $out/share/rust
-          ln -s ${pkgs.aws-lc.dev}/include/aws-lc/openssl $out/include/openssl
-          ln -s ${pkgs.aws-lc}/lib $out/lib
-          ln -s ${pkgs.aws-lc.dev}/share/rust/aws_lc_bindings.rs $out/share/rust/
-        '';
+      aws-lc-system = pkgs: import ./nix/aws-lc-system.nix { inherit pkgs; };
     in
     {
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
@@ -54,21 +47,27 @@
         };
       });
 
-      packages = forAllSystems (pkgs: {
-        default = pkgs.rustPlatform.buildRustPackage {
-          pname = "stremio-debrief";
-          version = "0.1.0";
-          src = ./.;
-          cargoLock.lockFile = ./Cargo.lock;
-          nativeBuildInputs = with pkgs; [
-            pkg-config
-          ];
-          buildInputs = with pkgs; [
-            aws-lc
-            sqlite
-          ];
-          AWS_LC_SYS_SYSTEM_DIR = "${aws-lc-system pkgs}";
-          meta.mainProgram = "stremio-debrief";
+      packages = forAllSystems (pkgs: rec {
+        stremio-debrief = pkgs.callPackage ./nix/package.nix { };
+        default = stremio-debrief;
+      });
+
+      overlays.default = final: _: {
+        stremio-debrief = final.callPackage ./nix/package.nix { };
+      };
+
+      nixosModules.default = { pkgs, lib, ... }: {
+        imports = [ ./nix/module.nix ];
+        services.stremio-debrief.package =
+          lib.mkDefault
+            self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      };
+
+      checks = forAllSystems (pkgs: {
+        package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        module = import ./nix/module-check.nix {
+          inherit nixpkgs pkgs;
+          module = self.nixosModules.default;
         };
       });
     };
