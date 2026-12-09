@@ -674,6 +674,8 @@ an L4 differential version.
 | P-34 | `l3_native_restart_resumes` | — | L3 only |
 | P-35 | `l3_native_play_through_service` | — | L3 only |
 | P-36 | `l3_native_select_widen_narrow` | — | L3 only |
+| P-37 | `s_metadata_first_poll_is_prompt` | S-PLAY-2.3 | L2 only |
+| P-38 | `s_metadata_wait_does_not_spin_past_deadline` | S-PLAY-2.3 | L2 only |
 
 ### 7.6 Manual smoke test (optional, CC content only)
 

@@ -394,6 +394,18 @@ the returned peer list. Without the exclusion the magnet L3 test failed
 d. **Restart test shape.** Because of (a), `l3_native_restart_resumes`
 uses a finished 16 MiB torrent (the finish flush is deterministic) rather
 than a partial download.
+e. **Peer request window capped at 32 blocks.** librqbit's default reserves
+a peer's whole request window (128 blocks of 16 KiB = 2 MiB) from the
+natural piece queue in the gap between our unpause and stream registration,
+so a cold mid/tail read queues behind the natural-order pieces (~1.5 s at
+1 MiB/s in the benchmark; 113 ms with the cap). The cap is set at session
+level (`SessionOptions.connect.peer_opts.max_request_window = Some(32)`),
+so fresh adds, magnet resolution and torrents restored after a restart
+all get it; a per-add cap would miss restored torrents, which librqbit
+restores with the session defaults. Tradeoff: per-peer in-flight
+data is capped at 512 KiB, so one peer on a 100 ms link tops out near
+5 MiB/s; the real-swarm throughput impact is unmeasured (to be checked
+with a CC torrent run).
 
 ## Memory measurement (T10.3)
 

@@ -995,7 +995,7 @@ impl<B: DownloadBackend> Inner<B> {
             state.slot_mut(hash).live_access = Some(now());
         }
         let mut delay = if from_magnet {
-            (self.config.metadata_timeout() / 4).clamp(MIN_BACKOFF, MAX_BACKOFF)
+            MIN_BACKOFF
         } else {
             METADATA_POLL
         };
@@ -1032,10 +1032,21 @@ impl<B: DownloadBackend> Inner<B> {
                     return Err(EnsureFailure::MetadataTimeout);
                 }
             }
-            tokio::time::sleep(delay).await;
-            if !from_magnet {
-                delay = (delay * 2).min(MAX_BACKOFF);
-            }
+            let wait = if from_magnet {
+                let remaining = self
+                    .config
+                    .metadata_timeout()
+                    .saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    delay
+                } else {
+                    delay.min(remaining)
+                }
+            } else {
+                delay
+            };
+            tokio::time::sleep(wait).await;
+            delay = (delay * 2).min(MAX_BACKOFF);
         };
         let bytes = match self.backend.export(&reference).await {
             Ok(bytes) => bytes,

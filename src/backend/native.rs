@@ -10,9 +10,9 @@ use std::time::Duration;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::dht::DhtPersistenceConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerOptions,
-    ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig, TorrentStats,
-    TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, DhtSessionConfig,
+    ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
+    SessionPersistenceConfig, TorrentStats, TorrentStatsState,
 };
 use librqbit_core::hash_id::Id20;
 use tokio::io::AsyncSeekExt;
@@ -438,6 +438,13 @@ impl NativeBackend {
                 disable_local_service_discovery: true,
                 ipv4_only: opts.listen.is_ipv4(),
                 runtime_worker_threads: Some(opts.max_streams.get().saturating_add(8)),
+                connect: Some(ConnectionOptions {
+                    peer_opts: Some(PeerConnectionOptions {
+                        max_request_window: Some(32),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
                 client_name_and_version: Some(format!(
                     "stremio-debrief {}",
                     env!("CARGO_PKG_VERSION")

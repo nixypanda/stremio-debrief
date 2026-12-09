@@ -287,6 +287,99 @@ async fn p09_aborted_play_shares_the_ensure() {
 }
 
 #[tokio::test]
+async fn s_metadata_first_poll_is_prompt() {
+    let config = TestConfig {
+        metadata_timeout_ms: 90_000,
+        ..TestConfig::default()
+    };
+    let server = TestServer::start(config).await;
+    let data = content(37, 32 * 1024);
+    let built = TorrentBuilder::new("prompt").single(data.clone()).build();
+    let hash = seed_built(&server, &built);
+    server.fake().hold_metadata(hash);
+    let descriptor = descriptor(
+        hash,
+        FileChoice::Exact(FileIdx::new(0)),
+        "movie",
+        "tt0100037",
+    );
+    let url = server.play_url(&descriptor, None);
+    let client = server.client().clone();
+    let pending = tokio::spawn(async move {
+        client
+            .get(url.as_str())
+            .header(RANGE, "bytes=0-0")
+            .send()
+            .await
+    });
+    eventually(
+        "the ensure to poll for metadata",
+        || async { server.fake().metadata_polls(hash) },
+        |polls| *polls > 0,
+    )
+    .await;
+    server.fake().release_metadata(hash);
+    let released = std::time::Instant::now();
+    let mut response = pending.await.unwrap().unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    server.fake().arrive_pieces(hash, 1);
+    let first = response.chunk().await.unwrap().unwrap();
+    assert_eq!(first.as_ref(), &data[..1]);
+    assert!(
+        released.elapsed() < Duration::from_millis(750),
+        "the first byte after metadata became ready took {:?}",
+        released.elapsed()
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn s_metadata_wait_does_not_spin_past_deadline() {
+    let config = TestConfig {
+        metadata_timeout_ms: 100,
+        ..TestConfig::default()
+    };
+    let server = TestServer::start(config).await;
+    let data = content(38, 32 * 1024);
+    let built = TorrentBuilder::new("spin").single(data).build();
+    let hash = seed_built(&server, &built);
+    server.fake().hold_metadata(hash);
+    server.fake().set_checking(hash, true);
+    let descriptor = descriptor(
+        hash,
+        FileChoice::Exact(FileIdx::new(0)),
+        "movie",
+        "tt0100038",
+    );
+    let url = server.play_url(&descriptor, None);
+    let client = server.client().clone();
+    let pending = tokio::spawn(async move {
+        client
+            .get(url.as_str())
+            .header(RANGE, "bytes=0-0")
+            .send()
+            .await
+    });
+    eventually(
+        "the ensure to poll for metadata",
+        || async { server.fake().metadata_polls(hash) },
+        |polls| *polls > 0,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = server.fake().metadata_polls(hash);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let polls = server.fake().metadata_polls(hash) - before;
+    assert!(
+        polls < 10,
+        "metadata was polled {polls} times in 500 ms past the deadline"
+    );
+    pending.abort();
+    let _ = pending.await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn p10_cached_play_with_backend_down() {
     let data = content(41, 40_000);
     let built = TorrentBuilder::new("cached").single(data.clone()).build();
