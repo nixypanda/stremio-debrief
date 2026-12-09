@@ -642,8 +642,8 @@ is accepted only for the reported `sources.json.refreshSeconds`.
 
 ```rust
 pub struct Capabilities { pub piece_map: bool, pub local_files: bool, pub sequential: bool }
-pub struct BackendRef(String);                 // opaque (qBittorrent: lowercase info hash)
-impl BackendRef { pub fn new(raw: impl Into<String>) -> Self; pub fn as_str(&self) -> &str; }
+pub struct BackendRef(InfoHash);              // opaque; every backend hash parameter and cache path is built from it
+impl BackendRef { pub fn new(hash: InfoHash) -> Self; pub fn hash(&self) -> InfoHash; }
 pub enum Locator { LocalPath(PathBuf), Http(Url), Redirect(Url) }
 pub enum Metadata { Pending, Ready(TorrentLayout) }
 pub struct BackendFileStatus { pub key: FileKey, pub done: bool, pub selected: bool, pub downloaded: u64 }

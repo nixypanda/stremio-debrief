@@ -17,16 +17,16 @@ pub struct Capabilities {
     pub sequential: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct BackendRef(String);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BackendRef(InfoHash);
 
 impl BackendRef {
-    pub fn new(raw: impl Into<String>) -> Self {
-        Self(raw.into())
+    pub fn new(hash: InfoHash) -> Self {
+        Self(hash)
     }
 
-    pub fn as_str(&self) -> &str {
-        &self.0
+    pub fn hash(&self) -> InfoHash {
+        self.0
     }
 }
 

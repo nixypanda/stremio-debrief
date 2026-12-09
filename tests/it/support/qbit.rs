@@ -71,6 +71,17 @@ impl Reply {
         self
     }
 
+    fn without_files(mut self) -> Self {
+        if let ReplyBody::Json(Value::Array(entries)) = &mut self.body {
+            for entry in entries {
+                if let Value::Object(entry) = entry {
+                    entry.remove("files");
+                }
+            }
+        }
+        self
+    }
+
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let mut response = Response::builder().status(status);
@@ -159,18 +170,32 @@ async fn handle(State(state): State<Arc<WebUiState>>, request: Request) -> Respo
         .unwrap_or_default()
         .to_vec();
     let path = parts.uri.path().to_string();
+    let query = parts.uri.query().map(str::to_string);
+    let method = parts.method;
     state
         .requests
         .lock()
         .expect("request log")
         .push(RecordedRequest {
-            method: parts.method,
+            method: method.clone(),
             path: path.clone(),
-            query: parts.uri.query().map(str::to_string),
+            query: query.clone(),
             headers: parts.headers,
-            body,
+            body: body.clone(),
         });
-    let reply = {
+    if method == axum::http::Method::POST
+        && let Some(query) = &query
+    {
+        let body_keys: Vec<String> = url::form_urlencoded::parse(&body)
+            .map(|(key, _)| key.into_owned())
+            .collect();
+        let missing_in_body = url::form_urlencoded::parse(query.as_bytes())
+            .any(|(key, _)| !body_keys.iter().any(|body_key| body_key == key.as_ref()));
+        if missing_in_body {
+            return Reply::status(400).into_response();
+        }
+    }
+    let mut reply = {
         let mut routes = state.routes.lock().expect("route table");
         match routes.get_mut(&path) {
             Some(queue) if queue.len() > 1 => queue.remove(0),
@@ -178,6 +203,12 @@ async fn handle(State(state): State<Arc<WebUiState>>, request: Request) -> Respo
             None => Reply::status(404),
         }
     };
+    let include_files = query
+        .as_deref()
+        .is_some_and(|query| query.split('&').any(|pair| pair == "includeFiles=true"));
+    if path == "/api/v2/torrents/info" && !include_files {
+        reply = reply.without_files();
+    }
     reply.into_response()
 }
 

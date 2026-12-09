@@ -733,11 +733,11 @@ impl FakeBackend {
 }
 
 fn backend_ref(hash: InfoHash) -> BackendRef {
-    BackendRef::new(hash.to_string())
+    BackendRef::new(hash)
 }
 
 fn parse_ref(r: &BackendRef) -> Option<InfoHash> {
-    r.as_str().parse().ok()
+    Some(r.hash())
 }
 
 impl FakeHandle {

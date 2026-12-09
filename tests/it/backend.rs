@@ -102,7 +102,7 @@ async fn fake_backend_piece_arrival_table() {
         .ensure(&torrent_ref(hash), TorrentSource::Magnet)
         .await
         .unwrap();
-    assert_eq!(r.as_str(), hash.to_string());
+    assert_eq!(r.hash(), hash);
 
     let layout = match backend.metadata(&r).await.unwrap() {
         Metadata::Ready(layout) => layout,

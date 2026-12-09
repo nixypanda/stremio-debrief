@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
@@ -88,6 +88,10 @@ impl QbitBackend {
         url
     }
 
+    fn hash_query(&self, path: &str, key: &str, hash: InfoHash) -> Url {
+        self.query(path, &[(key, &hash.to_string())])
+    }
+
     async fn login(&self) -> Result<(), BackendError> {
         let Some(username) = self.username.as_deref() else {
             return Err(BackendError::Unavailable(
@@ -98,10 +102,9 @@ impl QbitBackend {
             ("username", username.to_string()),
             ("password", self.password.clone()),
         ];
-        let url = self.endpoint("api/v2/auth/login");
         let response = self
             .client
-            .post(url)
+            .post(self.endpoint("api/v2/auth/login"))
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
@@ -162,17 +165,43 @@ impl QbitBackend {
         .await
     }
 
-    async fn ownership(&self, hash: &str) -> Result<Ownership, BackendError> {
+    async fn inspect(&self, hash: InfoHash) -> Result<(Ownership, Option<Value>), BackendError> {
         let value = self
-            .get_json(self.query("api/v2/torrents/info", &[("hashes", hash)]))
+            .get_json(self.hash_query("api/v2/torrents/info", "hashes", hash))
             .await?;
-        ownership_from(&value, &self.category)
+        let ownership = ownership_from(&value, &self.category)?;
+        let entry = match ownership {
+            Ownership::Ours => value
+                .as_array()
+                .and_then(|entries| entries.first())
+                .cloned(),
+            _ => None,
+        };
+        Ok((ownership, entry))
     }
 
-    async fn wait_listed(&self, hash: &str) -> Result<(), BackendError> {
+    async fn require_ours(&self, hash: InfoHash) -> Result<Value, BackendError> {
+        match self.inspect(hash).await? {
+            (Ownership::Ours, Some(entry)) => Ok(entry),
+            (Ownership::Foreign, _) => Err(BackendError::ForeignTorrent),
+            _ => Err(BackendError::NotFound),
+        }
+    }
+
+    async fn post_owned(
+        &self,
+        hash: InfoHash,
+        url: Url,
+        form: Vec<(&str, String)>,
+    ) -> Result<Response, BackendError> {
+        self.require_ours(hash).await?;
+        self.post(url, form).await
+    }
+
+    async fn wait_listed(&self, hash: InfoHash) -> Result<(), BackendError> {
         let deadline = tokio::time::Instant::now() + LIST_TIMEOUT;
         loop {
-            match self.ownership(hash).await? {
+            match self.inspect(hash).await?.0 {
                 Ownership::Ours => return Ok(()),
                 Ownership::Foreign => return Err(BackendError::ForeignTorrent),
                 Ownership::Absent => {}
@@ -186,38 +215,60 @@ impl QbitBackend {
         }
     }
 
-    async fn entry(&self, hash: &str) -> Result<Option<Value>, BackendError> {
-        let value = self
-            .get_json(self.query("api/v2/torrents/info", &[("hashes", hash)]))
-            .await?;
-        let entries = value
-            .as_array()
-            .ok_or_else(|| BackendError::Unavailable("qBittorrent returned no list".into()))?;
-        Ok(entries.first().cloned())
-    }
-
-    async fn start(&self, hash: &str) -> Result<(), BackendError> {
+    async fn start(&self, hash: InfoHash) -> Result<(), BackendError> {
         let response = self
-            .post(
+            .post_owned(
+                hash,
                 self.endpoint("api/v2/torrents/start"),
                 vec![("hashes", hash.to_string())],
             )
             .await?;
-        success(response).await.map(|_| ())
+        success(response).await?;
+        let entry = self.require_ours(hash).await?;
+        if state_is_queued(state_of(&entry)) {
+            self.force_start(hash).await?;
+        }
+        Ok(())
     }
 
-    async fn add_peers(&self, hash: &str, t: &TorrentRef) -> Result<(), BackendError> {
+    async fn force_start(&self, hash: InfoHash) -> Result<(), BackendError> {
+        let response = self
+            .post_owned(
+                hash,
+                self.endpoint("api/v2/torrents/setForceStart"),
+                vec![("hashes", hash.to_string()), ("value", "true".into())],
+            )
+            .await?;
+        success(response).await?;
+        let deadline = tokio::time::Instant::now() + STOP_TIMEOUT;
+        loop {
+            let entry = self.require_ours(hash).await?;
+            if !state_is_queued(state_of(&entry)) {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(BackendError::Unavailable(
+                    "qBittorrent kept the torrent queued".into(),
+                ));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    async fn add_peers(&self, hash: InfoHash, t: &TorrentRef) -> Result<(), BackendError> {
+        self.require_ours(hash).await?;
         let trackers = self
-            .get_json(self.query("api/v2/torrents/trackers", &[("hash", hash)]))
+            .get_json(self.hash_query("api/v2/torrents/trackers", "hash", hash))
             .await?;
         let seeds = self
-            .get_json(self.query("api/v2/torrents/webseeds", &[("hash", hash)]))
+            .get_json(self.hash_query("api/v2/torrents/webseeds", "hash", hash))
             .await?;
         let (trackers, seeds) =
             missing_peers(&trackers, &seeds, &t.trackers, &t.web_seeds, t.private);
         if !trackers.is_empty() {
             let response = self
-                .post(
+                .post_owned(
+                    hash,
                     self.endpoint("api/v2/torrents/addTrackers"),
                     vec![("hash", hash.to_string()), ("urls", trackers.join("\n"))],
                 )
@@ -226,9 +277,10 @@ impl QbitBackend {
         }
         if !seeds.is_empty() {
             let response = self
-                .post(
+                .post_owned(
+                    hash,
                     self.endpoint("api/v2/torrents/addWebSeeds"),
-                    vec![("hash", hash.to_string()), ("urls", seeds.join("\n"))],
+                    vec![("hash", hash.to_string()), ("urls", seeds.join("|"))],
                 )
                 .await?;
             success(response).await?;
@@ -236,9 +288,9 @@ impl QbitBackend {
         Ok(())
     }
 
-    async fn priorities(&self, hash: &str) -> Result<Vec<(u32, u32)>, BackendError> {
+    async fn priorities(&self, hash: InfoHash) -> Result<Vec<(u32, u32)>, BackendError> {
         let value = self
-            .get_json(self.query("api/v2/torrents/files", &[("hash", hash)]))
+            .get_json(self.hash_query("api/v2/torrents/files", "hash", hash))
             .await?;
         let entries = value
             .as_array()
@@ -264,7 +316,7 @@ impl QbitBackend {
 
     async fn set_priorities(
         &self,
-        hash: &str,
+        hash: InfoHash,
         ids: &[u32],
         priority: u32,
     ) -> Result<(), BackendError> {
@@ -273,7 +325,8 @@ impl QbitBackend {
         }
         let joined = ids.iter().map(u32::to_string).collect::<Vec<_>>().join("|");
         let response = self
-            .post(
+            .post_owned(
+                hash,
                 self.endpoint("api/v2/torrents/filePrio"),
                 vec![
                     ("hash", hash.to_string()),
@@ -285,20 +338,18 @@ impl QbitBackend {
         success(response).await.map(|_| ())
     }
 
-    async fn sequential(&self, hash: &str) -> Result<(), BackendError> {
-        let entry = self.entry(hash).await?.ok_or(BackendError::NotFound)?;
+    async fn sequential(&self, hash: InfoHash) -> Result<(), BackendError> {
+        let entry = self.require_ours(hash).await?;
         if !entry
             .get("seq_dl")
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
             let response = self
-                .post(
-                    self.query(
-                        "api/v2/torrents/toggleSequentialDownload",
-                        &[("hashes", hash)],
-                    ),
-                    Vec::new(),
+                .post_owned(
+                    hash,
+                    self.endpoint("api/v2/torrents/toggleSequentialDownload"),
+                    vec![("hashes", hash.to_string())],
                 )
                 .await?;
             success(response).await?;
@@ -309,12 +360,10 @@ impl QbitBackend {
             .unwrap_or(false)
         {
             let response = self
-                .post(
-                    self.query(
-                        "api/v2/torrents/toggleFirstLastPiecePrio",
-                        &[("hashes", hash)],
-                    ),
-                    Vec::new(),
+                .post_owned(
+                    hash,
+                    self.endpoint("api/v2/torrents/toggleFirstLastPiecePrio"),
+                    vec![("hashes", hash.to_string())],
                 )
                 .await?;
             success(response).await?;
@@ -322,14 +371,17 @@ impl QbitBackend {
         Ok(())
     }
 
-    async fn wait_stopped(&self, hash: &str) -> Result<(), BackendError> {
+    async fn wait_stopped(&self, hash: InfoHash) -> Result<(), BackendError> {
         let deadline = tokio::time::Instant::now() + STOP_TIMEOUT;
         loop {
-            let Some(entry) = self.entry(hash).await? else {
-                return Err(BackendError::NotFound);
-            };
-            let state = entry.get("state").and_then(Value::as_str).unwrap_or("");
-            if state_is_stopped(state) {
+            let (ownership, entry) = self.inspect(hash).await?;
+            match ownership {
+                Ownership::Foreign => return Err(BackendError::ForeignTorrent),
+                Ownership::Absent => return Err(BackendError::NotFound),
+                Ownership::Ours => {}
+            }
+            let state = entry.as_ref().map(state_of).unwrap_or("");
+            if state_is_stopped(state) || state_is_checking(state) {
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
@@ -341,17 +393,28 @@ impl QbitBackend {
         }
     }
 
-    async fn clean_cache_dir(&self, hash: &str) -> Result<(), BackendError> {
-        let dir = self.cache_dir.join(hash);
-        if !tokio::fs::try_exists(&dir).await.map_err(io)? {
-            return Ok(());
+    async fn clean_cache(&self, hash: InfoHash) -> Result<(), BackendError> {
+        let dir = self.cache_dir.join(hash.to_string());
+        let metadata = match tokio::fs::symlink_metadata(&dir).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(io(error)),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(BackendError::UnsafePath);
         }
-        let dir = tokio::fs::canonicalize(&dir).await.map_err(io)?;
         let cache = tokio::fs::canonicalize(&self.cache_dir).await.map_err(io)?;
-        if dir.parent() != Some(cache.as_path()) {
+        let resolved = tokio::fs::canonicalize(&dir).await.map_err(io)?;
+        if resolved != cache.join(hash.to_string()) {
             return Err(BackendError::UnsafePath);
         }
         tokio::fs::remove_dir_all(&dir).await.map_err(io)
+    }
+
+    async fn clean_cache_or_log(&self, hash: InfoHash) {
+        if let Err(error) = self.clean_cache(hash).await {
+            tracing::warn!(%error, "cache cleanup after torrent removal failed");
+        }
     }
 }
 
@@ -365,24 +428,33 @@ impl DownloadBackend for QbitBackend {
     }
 
     async fn ensure(&self, t: &TorrentRef, src: TorrentSource) -> Result<BackendRef, BackendError> {
-        let hash = t.hash.to_string();
-        match self.ownership(&hash).await? {
-            Ownership::Foreign => return Err(BackendError::ForeignTorrent),
-            Ownership::Ours => {
-                let entry = self.entry(&hash).await?.unwrap_or(Value::Null);
-                let stopped =
-                    state_is_stopped(entry.get("state").and_then(Value::as_str).unwrap_or(""));
+        let hash = t.hash;
+        match self.inspect(hash).await? {
+            (Ownership::Foreign, _) => return Err(BackendError::ForeignTorrent),
+            (Ownership::Ours, entry) => {
+                let entry = entry.ok_or(BackendError::NotFound)?;
+                let expected = self.cache_dir.join(hash.to_string());
+                let save_path = entry
+                    .get("save_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !same_path(Path::new(save_path), &expected).await {
+                    return Err(BackendError::Unavailable(format!(
+                        "qBittorrent stores torrent {hash} at {save_path}, not in the cache directory"
+                    )));
+                }
+                let stopped = state_is_stopped(state_of(&entry));
                 let metadata = entry
                     .get("has_metadata")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 if stopped && !metadata {
-                    self.start(&hash).await?;
+                    self.start(hash).await?;
                 }
-                self.add_peers(&hash, t).await?;
+                self.add_peers(hash, t).await?;
                 return Ok(BackendRef::new(hash));
             }
-            Ownership::Absent => {}
+            (Ownership::Absent, _) => {}
         }
         let form = AddForm::new(t, &src, &self.cache_dir, &self.category);
         let add_url = self.endpoint("api/v2/torrents/add");
@@ -392,10 +464,10 @@ impl DownloadBackend for QbitBackend {
         match response.status() {
             status if status.is_success() => {}
             StatusCode::CONFLICT => {
-                return match self.ownership(&hash).await? {
-                    Ownership::Ours => Ok(BackendRef::new(hash)),
-                    Ownership::Foreign => Err(BackendError::ForeignTorrent),
-                    Ownership::Absent => Err(BackendError::Unavailable(
+                return match self.inspect(hash).await? {
+                    (Ownership::Ours, _) => Ok(BackendRef::new(hash)),
+                    (Ownership::Foreign, _) => Err(BackendError::ForeignTorrent),
+                    (Ownership::Absent, _) => Err(BackendError::Unavailable(
                         "qBittorrent reported a duplicate but has no such torrent".into(),
                     )),
                 };
@@ -406,18 +478,27 @@ impl DownloadBackend for QbitBackend {
                 )));
             }
         }
-        self.wait_listed(&hash).await?;
-        self.add_peers(&hash, t).await?;
+        let result = async {
+            self.wait_listed(hash).await?;
+            self.add_peers(hash, t).await
+        }
+        .await;
+        if let Err(error) = result {
+            if let Err(cleanup) = self.remove(&BackendRef::new(hash), false).await {
+                tracing::warn!(%cleanup, "removing a failed add failed");
+            }
+            return Err(error);
+        }
         Ok(BackendRef::new(hash))
     }
 
     async fn metadata(&self, r: &BackendRef) -> Result<Metadata, BackendError> {
-        let hash = r.as_str();
+        let hash = r.hash();
         let files = self
-            .get_json(self.query("api/v2/torrents/files", &[("hash", hash)]))
+            .get_json(self.hash_query("api/v2/torrents/files", "hash", hash))
             .await?;
         let properties = self
-            .get_json(self.query("api/v2/torrents/properties", &[("hash", hash)]))
+            .get_json(self.hash_query("api/v2/torrents/properties", "hash", hash))
             .await?;
         let piece_size = properties
             .get("piece_size")
@@ -434,8 +515,14 @@ impl DownloadBackend for QbitBackend {
     }
 
     async fn export(&self, r: &BackendRef) -> Result<Vec<u8>, BackendError> {
+        let hash = r.hash();
+        match self.inspect(hash).await?.0 {
+            Ownership::Foreign => return Err(BackendError::ForeignTorrent),
+            Ownership::Absent => return Err(BackendError::NotFound),
+            Ownership::Ours => {}
+        }
         let response = self
-            .get(self.query("api/v2/torrents/export", &[("hash", r.as_str())]))
+            .get(self.hash_query("api/v2/torrents/export", "hash", hash))
             .await?;
         match response.status() {
             status if status.is_success() => {
@@ -449,7 +536,8 @@ impl DownloadBackend for QbitBackend {
     }
 
     async fn select(&self, r: &BackendRef, files: &[FileIdx]) -> Result<(), BackendError> {
-        let hash = r.as_str();
+        let hash = r.hash();
+        self.require_ours(hash).await?;
         let priorities = self.priorities(hash).await?;
         let requested: BTreeSet<u32> = files.iter().map(|file| file.get()).collect();
         let skip: Vec<u32> = priorities
@@ -471,7 +559,8 @@ impl DownloadBackend for QbitBackend {
     }
 
     async fn deselect(&self, r: &BackendRef, files: &[FileIdx]) -> Result<(), BackendError> {
-        let hash = r.as_str();
+        let hash = r.hash();
+        self.require_ours(hash).await?;
         let priorities = self.priorities(hash).await?;
         let requested: BTreeSet<u32> = files.iter().map(|file| file.get()).collect();
         let ids: Vec<u32> = priorities
@@ -487,9 +576,9 @@ impl DownloadBackend for QbitBackend {
         r: &BackendRef,
         f: &ChosenFile,
     ) -> Result<Availability, BackendError> {
-        let hash = r.as_str();
+        let hash = r.hash();
         let files = self
-            .get_json(self.query("api/v2/torrents/files", &[("hash", hash)]))
+            .get_json(self.hash_query("api/v2/torrents/files", "hash", hash))
             .await?;
         let progress = files
             .as_array()
@@ -508,13 +597,16 @@ impl DownloadBackend for QbitBackend {
             return Ok(Availability::Complete);
         }
         let states = self
-            .get_json(self.query("api/v2/torrents/pieceStates", &[("hash", hash)]))
+            .get_json(self.hash_query("api/v2/torrents/pieceStates", "hash", hash))
             .await?;
         piece_availability(&states, f)
     }
 
     async fn locate(&self, r: &BackendRef, f: &ChosenFile) -> Result<Locator, BackendError> {
-        let path = self.cache_dir.join(r.as_str()).join(f.path.as_path());
+        let path = self
+            .cache_dir
+            .join(r.hash().to_string())
+            .join(f.path.as_path());
         if tokio::fs::try_exists(&path).await.map_err(io)? {
             return Ok(Locator::LocalPath(path));
         }
@@ -531,7 +623,10 @@ impl DownloadBackend for QbitBackend {
         let value = self
             .get_json(self.query(
                 "api/v2/torrents/info",
-                &[("category", self.category.as_str())],
+                &[
+                    ("category", self.category.as_str()),
+                    ("includeFiles", "true"),
+                ],
             ))
             .await?;
         let entries = value
@@ -539,38 +634,27 @@ impl DownloadBackend for QbitBackend {
             .ok_or_else(|| BackendError::Unavailable("qBittorrent returned no list".into()))?;
         let mut statuses = Vec::with_capacity(entries.len());
         for entry in entries {
+            if entry.get("category").and_then(Value::as_str) != Some(self.category.as_str()) {
+                continue;
+            }
             let hash: InfoHash = entry
                 .get("hash")
                 .and_then(Value::as_str)
                 .ok_or_else(|| BackendError::Unavailable("torrent without a hash".into()))?
                 .parse()
                 .map_err(|_| BackendError::Unavailable("torrent with an invalid hash".into()))?;
-            let files = match self
-                .get_json(
-                    self.query(
-                        "api/v2/torrents/files",
-                        &[(
-                            "hash",
-                            entry
-                                .get("hash")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default(),
-                        )],
-                    ),
-                )
-                .await
-            {
-                Ok(files) => files,
-                Err(BackendError::NotFound) => Value::Array(Vec::new()),
-                Err(error) => return Err(error),
-            };
+            let files = entry
+                .get("files")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new()));
             statuses.push(status_from_info(hash, entry, &files)?);
         }
         Ok(statuses)
     }
 
     async fn stop(&self, r: &BackendRef) -> Result<(), BackendError> {
-        let hash = r.as_str();
+        let hash = r.hash();
+        self.require_ours(hash).await?;
         let version = self
             .get(self.endpoint("api/v2/app/version"))
             .await?
@@ -590,29 +674,70 @@ impl DownloadBackend for QbitBackend {
             "api/v2/torrents/pause"
         };
         let response = self
-            .post(self.endpoint(path), vec![("hashes", hash.to_string())])
+            .post_owned(
+                hash,
+                self.endpoint(path),
+                vec![("hashes", hash.to_string())],
+            )
             .await?;
         success(response).await?;
         self.wait_stopped(hash).await
     }
 
     async fn remove(&self, r: &BackendRef, delete_data: bool) -> Result<(), BackendError> {
-        let hash = r.as_str();
-        let response = self
-            .post(
+        let hash = r.hash();
+        let (ownership, entry) = self.inspect(hash).await?;
+        match ownership {
+            Ownership::Foreign => return Err(BackendError::ForeignTorrent),
+            Ownership::Absent => {
+                if delete_data {
+                    self.clean_cache_or_log(hash).await;
+                }
+                return Ok(());
+            }
+            Ownership::Ours => {}
+        }
+        let expected = self.cache_dir.join(hash.to_string());
+        let saved_here = match entry
+            .as_ref()
+            .and_then(|entry| entry.get("save_path"))
+            .and_then(Value::as_str)
+        {
+            Some(path) => same_path(Path::new(path), &expected).await,
+            None => false,
+        };
+        let delete_files = delete_data && saved_here;
+        let response = match self
+            .post_owned(
+                hash,
                 self.endpoint("api/v2/torrents/delete"),
                 vec![
                     ("hashes", hash.to_string()),
                     (
                         "deleteFiles",
-                        if delete_data { "true" } else { "false" }.to_string(),
+                        if delete_files { "true" } else { "false" }.to_string(),
                     ),
                 ],
             )
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(BackendError::NotFound) => {
+                if delete_data {
+                    self.clean_cache_or_log(hash).await;
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         match response.status() {
             status if status.is_success() => {}
-            StatusCode::NOT_FOUND => return Err(BackendError::NotFound),
+            StatusCode::NOT_FOUND => {
+                if delete_data {
+                    self.clean_cache_or_log(hash).await;
+                }
+                return Ok(());
+            }
             status => {
                 return Err(BackendError::Unavailable(format!(
                     "qBittorrent could not remove the torrent: {status}"
@@ -620,7 +745,7 @@ impl DownloadBackend for QbitBackend {
             }
         }
         if delete_data {
-            self.clean_cache_dir(hash).await?;
+            self.clean_cache_or_log(hash).await;
         }
         Ok(())
     }
@@ -716,6 +841,10 @@ fn layout_from_files(files: &Value, piece_size: i64) -> Result<Metadata, Backend
         .map_err(|error| BackendError::Unavailable(error.to_string()))
 }
 
+fn state_of(entry: &Value) -> &str {
+    entry.get("state").and_then(Value::as_str).unwrap_or("")
+}
+
 fn state_is_stopped(state: &str) -> bool {
     state.starts_with("stopped") || state.starts_with("paused")
 }
@@ -724,12 +853,16 @@ fn state_is_checking(state: &str) -> bool {
     state.starts_with("checking") || state == "allocating" || state == "moving"
 }
 
+fn state_is_queued(state: &str) -> bool {
+    state.starts_with("queued")
+}
+
 fn status_from_info(
     hash: InfoHash,
     info: &Value,
     files: &Value,
 ) -> Result<BackendTorrentStatus, BackendError> {
-    let state = info.get("state").and_then(Value::as_str).unwrap_or("");
+    let state = state_of(info);
     let peers = info.get("num_seeds").and_then(Value::as_u64).unwrap_or(0)
         + info.get("num_leechs").and_then(Value::as_u64).unwrap_or(0);
     let speed = info.get("dlspeed").and_then(Value::as_u64).unwrap_or(0);
@@ -862,6 +995,19 @@ fn missing_peers(
     (trackers, seeds)
 }
 
+async fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (
+        tokio::fs::canonicalize(a).await,
+        tokio::fs::canonicalize(b).await,
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn encode_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
@@ -900,12 +1046,7 @@ fn magnet(t: &TorrentRef) -> String {
 }
 
 impl AddForm {
-    fn new(
-        t: &TorrentRef,
-        src: &TorrentSource,
-        cache_dir: &std::path::Path,
-        category: &str,
-    ) -> Self {
+    fn new(t: &TorrentRef, src: &TorrentSource, cache_dir: &Path, category: &str) -> Self {
         let magnet = matches!(src, TorrentSource::Magnet).then(|| magnet(t));
         let torrent = match src {
             TorrentSource::File(bytes) => Some(bytes.clone()),
@@ -1078,7 +1219,8 @@ mod tests {
     fn qbit_file_status_table() {
         let files = json!([
             { "index": 0, "size": 100, "progress": 1.0, "priority": 0 },
-            { "index": 1, "size": 100, "progress": 0.5, "priority": 7 }
+            { "index": 1, "size": 100, "progress": 0.5, "priority": 7 },
+            { "index": 2, "size": 100, "progress": 0.0, "priority": 1 }
         ]);
         let statuses = file_statuses(hash(), &files);
         assert!(!statuses[0].selected);
@@ -1087,6 +1229,7 @@ mod tests {
         assert!(statuses[1].selected);
         assert!(!statuses[1].done);
         assert_eq!(statuses[1].downloaded, 50);
+        assert!(statuses[2].selected);
     }
 
     #[test]
@@ -1213,7 +1356,7 @@ mod tests {
             None,
             dir.path().to_path_buf(),
         );
-        let r = BackendRef::new(hash().to_string());
+        let r = BackendRef::new(hash());
         let tor = layout(4, &[("file.mkv", 8)]);
         let chosen = tor.choose(&FileChoice::Exact(FileIdx::new(0))).unwrap();
         let root = dir.path().join(hash().to_string());

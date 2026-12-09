@@ -14,10 +14,14 @@ called out in place.
 ## 1. Ownership and safety rules
 
 1. **Only touch torrents we own.** Add every torrent with
-   `category=stremio-debrief`, and the tag `stremio-debrief` as well. Every
-   list, status and delete call filters on that category. Never stop, delete or
-   change a torrent outside it. The same qBittorrent instance serves the *arr
-   stack.
+   `category=stremio-debrief`, and the tag `stremio-debrief` as well. Ownership
+   means the category is **exactly** `stremio-debrief` (not a prefix, not
+   empty). Before **every** mutation (select, deselect, stop, remove, start or
+   force start, addTrackers, addWebSeeds) re-read `GET /torrents/info` for the
+   hash and require it; otherwise refuse with `ForeignTorrent` and send no
+   request. `status()` also filters the returned list client-side. Never stop,
+   delete or change a torrent outside it. The same qBittorrent instance serves
+   the *arr stack.
 2. **Save path per torrent:** `savepath=<cacheDir>/<infohash>`,
    `autoTMM=false`, `contentLayout=Original`. That reproduces the Node layout
    `<cacheDir>/<hash>/<torrent path>` (CONTEXT P3), and `locate()` becomes
@@ -26,11 +30,18 @@ called out in place.
    single-file torrent at `<savepath>/<name>` and a multi-file torrent at
    `<savepath>/<root name>/<relative path>`; `content_path` is the file path or
    `<savepath>/<root name>` respectively.
-3. **Deleting data:** use `/torrents/delete?deleteFiles=true` and let
-   qBittorrent remove the files, since it owns them. It leaves the (now empty)
+3. **Deleting data:** only when the torrent's `save_path` is
+   `<cacheDir>/<infohash>` (compared as paths, canonicalized if they differ):
+   use `/torrents/delete?deleteFiles=true` and let qBittorrent remove the
+   files, since it owns them. If it is ours but saved elsewhere, delete the
+   torrent with `deleteFiles=false`. qBittorrent leaves the (now empty)
    save-path directory behind, so afterwards, if `<cacheDir>/<hash>` still
-   exists, remove it with `remove_dir_all`. Only do that after the path has
-   been checked to be a direct child of `cacheDir` (with `realpath`).
+   exists, remove it: `symlink_metadata` must say it is a real directory (a
+   symlink or any other file type is refused), `canonicalize(dir)` must equal
+   `canonicalize(cacheDir)/<hash>`, and only then `remove_dir_all` on the
+   unresolved path. A cleanup failure is logged and does not fail the
+   deletion. Removing an absent torrent still cleans `<cacheDir>/<hash>` and
+   succeeds.
 4. **Permissions (deployment):** qBittorrent writes into `cacheDir` and
    stremio-debrief reads (and deletes) from it. On NixOS both services share a
    group (`media` on the target host). The directory is `2770` with that group,
@@ -44,10 +55,15 @@ called out in place.
    `GET /torrents/info?hashes=<h>`. If the hash already exists with any category
    other than `stremio-debrief` (or with no category), refuse with
    `foreignTorrent` (HTTP 502) and never add, start, stop, modify or delete it.
-   If it exists in our category, `ensure` is an idempotent success. A duplicate
+   If it exists in our category, `ensure` is an idempotent success, but only
+   when its `save_path` is `<cacheDir>/<hash>`; otherwise `ensure` fails with a
+   clear `Unavailable` error and touches nothing. A duplicate
    add answers `409 Conflict` and qBittorrent leaves the existing torrent
    untouched (verified: category, tags, save path, trackers and web seeds were
    not merged), but the 409 alone does not say whose torrent it is.
+7. **If anything fails after a successful add** (listing, tracker or web-seed
+   merge), remove the torrent we just added with `deleteFiles=false` before
+   returning the error; a cleanup failure is logged.
 
 ## 2. Session
 
@@ -77,14 +93,14 @@ called out in place.
 
 | Trait method | qBittorrent calls | Notes |
 |---|---|---|
-| `ensure(t, src)` | `GET /torrents/info?hashes=<h>`. If absent: `POST /torrents/add` (multipart) with `urls=<magnet>` or `torrents=<file bytes>`, `savepath`, `category=stremio-debrief`, `tags=stremio-debrief`, `autoTMM=false`, `contentLayout=Original`, `sequentialDownload=true`, `firstLastPiecePrio=true`, and **`stopped=false` + `stopCondition=MetadataReceived` for a magnet, `stopped=true` for a `.torrent` upload**. Then `POST /torrents/addTrackers` with any trackers and web seeds not already present (`/torrents/addWebSeeds` if available) | Idempotent. Check the hash first and refuse a foreign category (§1.6). Success is `200` with `{"added_torrent_ids":[...],"failure_count":0,"pending_count":0,"success_count":1}`; a duplicate is `409 Conflict`; invalid `.torrent` bytes are `415` with `Error: '<name>' is not a valid torrent file.`; no `urls`/`torrents` field is `400`. The 5.x add flag is `stopped`; `paused=true` is silently ignored in 5.3.1. The magnet is built from `TorrentRef` (`xt`, `tr`, `ws`). `private` torrents get no extra trackers (Node parity). Default trackers from config are added for non-private torrents. |
+| `ensure(t, src)` | `GET /torrents/info?hashes=<h>`. If absent: `POST /torrents/add` (multipart) with `urls=<magnet>` or `torrents=<file bytes>`, `savepath`, `category=stremio-debrief`, `tags=stremio-debrief`, `autoTMM=false`, `contentLayout=Original`, `sequentialDownload=true`, `firstLastPiecePrio=true`, and **`stopped=false` + `stopCondition=MetadataReceived` for a magnet, `stopped=true` for a `.torrent` upload**. Then `POST /torrents/addTrackers` with any trackers and web seeds not already present (`/torrents/addWebSeeds` if available) | Idempotent. Check the hash first and refuse a foreign category (§1.6). Success is `200` with `{"added_torrent_ids":[...],"failure_count":0,"pending_count":0,"success_count":1}`; a duplicate is `409 Conflict`; invalid `.torrent` bytes are `415` with `Error: '<name>' is not a valid torrent file.`; no `urls`/`torrents` field is `400`. The 5.x add flag is `stopped`; `paused=true` is silently ignored in 5.3.1. The magnet is built from `TorrentRef` (`xt`, `tr`, `ws`). `private` torrents get no extra trackers (Node parity). Default trackers from config are added for non-private torrents. `addTrackers` takes newline-separated URLs; `addWebSeeds` takes `|`-separated URLs (a newline answers `400`, verified live). |
 | `metadata(r)` | `GET /torrents/files?hash=<h>` and `GET /torrents/properties?hash=<h>` (`piece_size`) | The parameter is `hash` (singular): `hashes` answers `400 Missing required parameters: hash`. For a known hash without metadata, `/files` is `200 []` and `properties` has `piece_size=-1`, `has_metadata=false`; `404 Not Found` means the hash is unknown. Build `TorrentLayout` from files in `index` order (`name` is the torrent-relative path *including the root folder* for multi-file torrents, `size` is per file). Offsets are computed by `TorrentLayout::new`, not trusted from the API. Any `RelPath` parse failure → `unsafePath`. |
-| `select(r, files)` | `POST /torrents/filePrio` with `id=<all others joined by \|>`, `priority=0`; then `id=<selected>`, `priority=7`; make sure sequential download and first/last-piece priority are on (`/torrents/info` exposes `seq_dl` and `f_l_piece_prio`; flip with `POST /torrents/toggleSequentialDownload?hashes=<h>` and `POST /torrents/toggleFirstLastPiecePrio?hashes=<h>`); then `POST /torrents/start?hashes=<h>` | Priority values: `0` skip, `1` normal, `7` maximum. The pipe separator works (`id=0\|2`). Only the `toggle*` endpoints exist; `setSequentialDownload` and `setFirstLastPiecePrio` are 404 in 5.3.1, so read the flags first. Selecting a file that is already selected is a no-op. A file that was selected stays selected: only ever widen the set (Node never deselects a playing file). |
+| `select(r, files)` | `POST /torrents/filePrio` with `id=<all others joined by \|>`, `priority=0`; then `id=<selected>`, `priority=7` (one request, pipe-separated); make sure sequential download and first/last-piece priority are on (`/torrents/info` exposes `seq_dl` and `f_l_piece_prio`; flip with `POST /torrents/toggleSequentialDownload` and `POST /torrents/toggleFirstLastPiecePrio`, **`hashes` in the POST form body**: a query-only parameter answers `400`); then `POST /torrents/start?hashes=<h>`; if the torrent is `queued*` afterwards, `POST /torrents/setForceStart` (`hashes`, `value=true`) | Priority values: `0` skip, `1` normal, `7` maximum. The pipe separator works (`id=0\|2`). Only the `toggle*` endpoints exist; `setSequentialDownload` and `setFirstLastPiecePrio` are 404 in 5.3.1, so read the flags first. Selecting a file that is already selected is a no-op. A file that was selected stays selected: only ever widen the set (Node never deselects a playing file); `deselect` is the explicit way to lower a priority. With `max_active_downloads=1` and a busy slot the torrent sits in `queuedDL` until force-started (verified live). |
 | `availability(r, f)` | `GET /torrents/pieceStates?hash=<h>` (array: 0 missing, 1 downloading, 2 have) | All three values were observed. The array is `[]` before metadata and can be `[]` for a stopped torrent: treat empty as unknown, not as "no pieces". `have = (state == 2)`. Build the `PieceMap` with `f.pieces`. If `/torrents/files` reports `progress == 1` for the file, return `Complete` and skip the piece call. |
 | `locate(r, f)` | — | `LocalPath(cacheDir/hash/f.path)`. Re-check `realpath` containment before opening. |
-| `status()` | `GET /torrents/info?category=stremio-debrief`, plus `/torrents/files` for torrents that are not finished | The category filter works (exact match). Fields present: `state`, `seq_dl`, `f_l_piece_prio`, `num_seeds`, `num_leechs`, `num_complete`, `num_incomplete`, `dlspeed`, `category`, `tags`, `auto_tmm`, `content_path`, `save_path`, `download_path`, `has_metadata`, `piece_size`, `pieces_num`, `progress`, `amount_left`, `ratio_limit`, `max_ratio`, `share_limit_action`. `peers = num_seeds + num_leechs` (connected peers; the `num_complete`/`num_incomplete` pair is the swarm count), `speed = dlspeed`, `stopped` from `state` (`stoppedDL`/`stoppedUP`, or `pausedDL`/`pausedUP` on 4.x). Note that torrent-level `progress` counts only *selected* files; it can be 1 while an unselected file is absent. |
-| `stop(r)` | `POST /torrents/stop?hashes=<h>` (4.x: `/torrents/pause`) | Complete torrent → `stoppedUP`, incomplete → `stoppedDL`. The transition is asynchronous: poll until the state is `stopped*`. Used for user pause and for the "complete and idle" park. |
-| `remove(r, delete)` | `POST /torrents/delete` with `hashes`, `deleteFiles` | See §1.3. `deleteFiles=false` keeps the files; `true` removes them and leaves the empty save-path directory. |
+| `status()` | `GET /torrents/info?category=stremio-debrief&includeFiles=true` | The category filter works (exact match) and the result is filtered again client-side. `includeFiles=true` adds a `files` array to each entry (same shape as `/torrents/files`; verified live), so no per-torrent request is needed. Fields present: `state`, `seq_dl`, `f_l_piece_prio`, `num_seeds`, `num_leechs`, `num_complete`, `num_incomplete`, `dlspeed`, `category`, `tags`, `auto_tmm`, `content_path`, `save_path`, `download_path`, `has_metadata`, `piece_size`, `pieces_num`, `progress`, `amount_left`, `ratio_limit`, `max_ratio`, `share_limit_action`. `peers = num_seeds + num_leechs` (connected peers; the `num_complete`/`num_incomplete` pair is the swarm count), `speed = dlspeed`, `stopped` from `state` (`stoppedDL`/`stoppedUP`, or `pausedDL`/`pausedUP` on 4.x). Note that torrent-level `progress` counts only *selected* files; it can be 1 while an unselected file is absent. A file's `selected` is `priority != 0` (priority 1 counts). |
+| `stop(r)` | `POST /torrents/stop?hashes=<h>` (4.x: `/torrents/pause`) | Complete torrent → `stoppedUP`, incomplete → `stoppedDL`. The transition is asynchronous: poll until the state is `stopped*`; a `checking*`, `allocating` or `moving` state after the accepted request also counts as success. Used for user pause and for the "complete and idle" park. |
+| `remove(r, delete)` | `POST /torrents/delete` with `hashes`, `deleteFiles` | See §1.3. `deleteFiles=false` keeps the files; `true` removes them (only when the save path is ours) and leaves the empty save-path directory. |
 
 Add is asynchronous: the `/torrents/add` response arrived after 0.6 ms and the
 torrent first appeared in `/torrents/info` 1.2 ms later in a local test. Do not
