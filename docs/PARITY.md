@@ -41,6 +41,7 @@ codes and messages.
 | D8 | `Content-Type: application/octet-stream` for mkv, m4v, avi and m2ts | The proper video type from the §3.4 table |
 | D9 | Config values are taken as JS coerces them: any token string, `maxCacheBytes: 0` allowed, an unparseable `metadataSource` silently dropped, numbers may be fractional | Strict parsing: an invalid `metadataSource` is an error, the token must be 24–128 URL-safe characters, `maxCacheBytes` must be non-zero, and numeric fields must be JSON integers |
 | D10 | A torrent engine error marks every entry of that torrent as `error` | A backend error during playback or maintenance is reported on the request or logged, and the entry keeps its state, because a qBittorrent outage is usually temporary |
+| D12 | A direct play that arrives while an eviction is removing the torrent from the engine aborts the eviction | The play waits for the eviction to finish and then takes the backend path (S-PLAY-1: wait, then re-check). The window is only the backend removal call |
 
 ### 1.3 Dropped (not implemented; parity tests skip them)
 
