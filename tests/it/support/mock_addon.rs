@@ -13,6 +13,8 @@ use axum::routing::any;
 use serde_json::Value;
 use tokio::sync::Notify;
 
+use stremio_debrief::core::stremio::encode_uri_component;
+
 #[derive(Clone)]
 pub struct Gate(Arc<GateInner>);
 
@@ -214,7 +216,14 @@ impl MockAddon {
     }
 
     pub fn stream_reply(&self, kind: &str, id: &str, reply: Reply) {
-        self.route(&format!("/stream/{kind}/{id}.json"), reply);
+        self.route(
+            &format!(
+                "/stream/{}/{}.json",
+                encode_uri_component(kind),
+                encode_uri_component(id)
+            ),
+            reply,
+        );
     }
 
     pub fn meta(&self, kind: &str, id: &str, meta: Value) {
@@ -222,7 +231,14 @@ impl MockAddon {
     }
 
     pub fn meta_reply(&self, kind: &str, id: &str, reply: Reply) {
-        self.route(&format!("/meta/{kind}/{id}.json"), reply);
+        self.route(
+            &format!(
+                "/meta/{}/{}.json",
+                encode_uri_component(kind),
+                encode_uri_component(id)
+            ),
+            reply,
+        );
     }
 
     pub fn torrent(&self, path: &str, bytes: Vec<u8>) {

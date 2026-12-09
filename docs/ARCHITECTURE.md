@@ -108,7 +108,7 @@ Expected size: about 2.5–3.5k lines of Rust excluding tests.
 | `tokio` (rt-multi-thread, macros, fs, time, sync, signal, net, io-util) | runtime | shell only |
 | `axum`, `tower-http` 0.6 (cors, trace) | HTTP server | shell only |
 | `http-body` 1 | `PlayStream` implements `Body` for the streaming response | shell only; already in axum's graph (CONTEXT decision 17) |
-| `reqwest` (rustls, json, multipart, cookies, stream) | addons and qBittorrent | shell only |
+| `reqwest` (rustls, json, multipart, cookies, stream, gzip) | addons and qBittorrent | shell only |
 | `sqlx` 0.9.x (`runtime-tokio`, `sqlite-unbundled`, `migrate`, `macros`) | SQLite executor and migrations | `default-features = false` |
 | `sea-query` 1.x (`backend-sqlite`, `derive`, `thread-safe`) | query building | `default-features = false` |
 | `sea-query-sqlx` 0.9.x (`sqlx-sqlite`, `runtime-tokio`) | bridge | **not** `sea-query-binder` |
@@ -686,17 +686,22 @@ be scripted: metadata delay, piece arrival rate, failures.
 
 **Never fetches manifests.** It keeps each configured source's inline
 `manifest` (§4.3) or its default, and answers stream/meta compatibility and
-`sources.json` from it. Fetches `/stream/{type}/{id}.json` (15 s timeout) and
-`/meta/{type}/{id}.json` (15 s), and `.torrent` URLs (8 s timeout, 16 MiB cap,
-`proxyHeaders.request` forwarded). It deserializes into permissive DTOs, then
-calls `core::stremio::classify` and `core::torrent::parse_torrent_file`.
-`Addons::streams` returns `(SourceId, Vec<StreamCandidate>)`: already
-classified and converted, with the `.torrent` download done inside `addons`.
-Failures from one source are logged and skipped (Node parity:
-`Promise.allSettled`). A `.torrent` downloaded for a stream is kept under
-`stateDir/torrents/<hash>.torrent`; after metadata resolves, the service also
-exports and stores the torrent for **every** torrent, including magnets
-(§5.5), so a later play can add it without peers for metadata.
+`sources.json` from it. Fetches `/stream/{type}/{id}.json` (15 s timeout,
+8 MiB cap) and `/meta/{type}/{id}.json` (15 s, 4 MiB), and `.torrent` URLs
+(8 s timeout, 16 MiB cap, `proxyHeaders.request` forwarded after dropping
+hop-by-hop and `proxy-*` headers). Bodies are capped while streaming. It
+deserializes into permissive DTOs, then calls `core::stremio::classify` and
+`core::torrent::parse_torrent_file`. `Addons::streams` returns
+`(SourceLabel, Vec<StreamCandidate>)` for each answering source, in
+configuration order: already classified and converted, with the `.torrent`
+downloads done inside `addons` (URLs deduplicated, at most 64 per source,
+8 at a time, 30 s overall deadline). Failures from one source are logged and
+skipped (Node parity: `Promise.allSettled`); dropping the future aborts the
+source tasks. A `.torrent` downloaded for a stream is kept under
+`stateDir/torrents/<hash>.torrent` (directory 0700, file 0600, written as a
+unique temporary file, fsynced and renamed); after metadata resolves, the
+service also exports and stores the torrent for **every** torrent, including
+magnets (§5.5), so a later play can add it without peers for metadata.
 
 ### 5.4 `store.rs`
 
