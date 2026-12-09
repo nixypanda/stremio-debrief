@@ -40,6 +40,7 @@ codes and messages.
 | D7 | Own torrent engine; no external store to collide with | If the info hash already exists in qBittorrent **outside** the `stremio-debrief` category (e.g. added by the *arr stack), stremio-debrief refuses with 502 and a clear error and never starts, stops, modifies or deletes that torrent. Prefetch moves on to the next candidate |
 | D8 | `Content-Type: application/octet-stream` for mkv, m4v, avi and m2ts | The proper video type from the §3.4 table |
 | D9 | Config values are taken as JS coerces them: any token string, `maxCacheBytes: 0` allowed, an unparseable `metadataSource` silently dropped, numbers may be fractional | Strict parsing: an invalid `metadataSource` is an error, the token must be 24–128 URL-safe characters, `maxCacheBytes` must be non-zero, and numeric fields must be JSON integers |
+| D10 | A torrent engine error marks every entry of that torrent as `error` | A backend error during playback or maintenance is reported on the request or logged, and the entry keeps its state, because a qBittorrent outage is usually temporary |
 
 ### 1.3 Dropped (not implemented; parity tests skip them)
 

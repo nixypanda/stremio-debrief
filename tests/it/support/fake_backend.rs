@@ -334,6 +334,7 @@ fn piece_ends(f: &ChosenFile) -> Vec<(u32, u64)> {
 struct Holds {
     ensure: HashMap<InfoHash, Gate>,
     select: HashMap<InfoHash, Gate>,
+    availability: HashMap<InfoHash, Gate>,
     stop: HashMap<InfoHash, Gate>,
     remove: HashMap<InfoHash, Gate>,
 }
@@ -584,7 +585,7 @@ impl FakeBackend {
         Ok(())
     }
 
-    fn do_availability(
+    async fn do_availability(
         &self,
         r: &BackendRef,
         f: &ChosenFile,
@@ -595,6 +596,17 @@ impl FakeBackend {
             return Err(error);
         }
         let hash = hash.ok_or(BackendError::NotFound)?;
+        let gate = self
+            .inner
+            .holds
+            .lock()
+            .unwrap()
+            .availability
+            .get(&hash)
+            .cloned();
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
         if let Some(error) = self
             .inner
             .hash_failures
@@ -1088,6 +1100,17 @@ impl FakeHandle {
         gate
     }
 
+    pub fn hold_availability(&self, hash: InfoHash) -> Gate {
+        let gate = Gate::closed();
+        self.inner
+            .holds
+            .lock()
+            .unwrap()
+            .availability
+            .insert(hash, gate.clone());
+        gate
+    }
+
     pub fn hold_select(&self, hash: InfoHash) -> Gate {
         let gate = Gate::closed();
         self.inner
@@ -1416,7 +1439,7 @@ impl DownloadBackend for FakeBackend {
         r: &BackendRef,
         f: &ChosenFile,
     ) -> Result<Availability, BackendError> {
-        self.do_availability(r, f)
+        self.do_availability(r, f).await
     }
 
     async fn locate(&self, r: &BackendRef, f: &ChosenFile) -> Result<Locator, BackendError> {

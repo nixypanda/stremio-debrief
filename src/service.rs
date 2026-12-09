@@ -92,7 +92,6 @@ struct LiveState {
     direct_access: HashMap<InfoHash, Timestamp>,
     ensures: HashMap<InfoHash, Arc<Ensure>>,
     evictions: HashMap<InfoHash, Arc<Notify>>,
-    refs: HashMap<InfoHash, BackendRef>,
     layouts: HashMap<InfoHash, TorrentLayout>,
     verifying: HashSet<InfoHash>,
     prefetch_generation: u64,
@@ -111,7 +110,6 @@ impl LiveState {
             direct_access: HashMap::new(),
             ensures: HashMap::new(),
             evictions: HashMap::new(),
-            refs: HashMap::new(),
             layouts: HashMap::new(),
             verifying: HashSet::new(),
             prefetch_generation: 0,
@@ -124,22 +122,11 @@ struct Ensure {
     tx: watch::Sender<Option<EnsureOutcome>>,
 }
 
-#[derive(Clone)]
-enum EnsureOutcome {
-    Ready {
-        reference: BackendRef,
-        layout: TorrentLayout,
-    },
-    Failed(EnsureFailure),
-}
+type EnsureOutcome = Result<Ready, EnsureFailure>;
 
 #[derive(Clone, Debug)]
 enum EnsureFailure {
-    NotFound,
-    UnsafePath,
-    Stopped,
-    ForeignTorrent,
-    Unavailable(String),
+    Backend(BackendError),
     MetadataTimeout,
     Io {
         kind: std::io::ErrorKind,
@@ -147,6 +134,7 @@ enum EnsureFailure {
     },
 }
 
+#[derive(Clone)]
 struct Ready {
     reference: BackendRef,
     layout: TorrentLayout,
@@ -207,24 +195,22 @@ impl Drop for EnsureTaskGuard {
         self.release();
         if !self.finished {
             self.cell
-                .finish(EnsureOutcome::Failed(EnsureFailure::Unavailable(
+                .finish(Err(EnsureFailure::Backend(BackendError::Unavailable(
                     "ensure cancelled".to_string(),
-                )));
+                ))));
         }
     }
 }
 
-#[derive(Clone, Copy)]
-enum GuardKind {
-    Backend,
-    Direct,
-}
-
-struct ReadGuard {
-    live: Arc<Mutex<LiveState>>,
-    hash: InfoHash,
-    file: Option<FileKey>,
-    kind: GuardKind,
+enum ReadGuard {
+    Backend {
+        live: Arc<Mutex<LiveState>>,
+        key: FileKey,
+    },
+    Direct {
+        live: Arc<Mutex<LiveState>>,
+        hash: InfoHash,
+    },
 }
 
 impl ReadGuard {
@@ -234,48 +220,37 @@ impl ReadGuard {
             *state.readers.entry(key.hash).or_insert(0) += 1;
             *state.file_readers.entry(key).or_insert(0) += 1;
         }
-        Self {
-            live,
-            hash: key.hash,
-            file: Some(key),
-            kind: GuardKind::Backend,
-        }
+        Self::Backend { live, key }
     }
 
     fn direct_reserved(live: Arc<Mutex<LiveState>>, hash: InfoHash) -> Self {
-        Self {
-            live,
-            hash,
-            file: None,
-            kind: GuardKind::Direct,
+        Self::Direct { live, hash }
+    }
+}
+
+fn release_count<K: std::hash::Hash + Eq>(counts: &mut HashMap<K, u32>, key: K) {
+    if let Some(count) = counts.get_mut(&key) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            counts.remove(&key);
         }
     }
 }
 
 impl Drop for ReadGuard {
     fn drop(&mut self) {
-        let mut state = lock(&self.live);
-        if let Some(count) = state.readers.get_mut(&self.hash) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                state.readers.remove(&self.hash);
-            }
-        }
-        if let Some(key) = self.file
-            && let Some(count) = state.file_readers.get_mut(&key)
-        {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                state.file_readers.remove(&key);
-            }
-        }
         let stamp = now();
-        match self.kind {
-            GuardKind::Backend => {
-                state.live_access.insert(self.hash, stamp);
+        match self {
+            Self::Backend { live, key } => {
+                let mut state = lock(live);
+                release_count(&mut state.readers, key.hash);
+                release_count(&mut state.file_readers, *key);
+                state.live_access.insert(key.hash, stamp);
             }
-            GuardKind::Direct => {
-                state.direct_access.insert(self.hash, stamp);
+            Self::Direct { live, hash } => {
+                let mut state = lock(live);
+                release_count(&mut state.readers, *hash);
+                state.direct_access.insert(*hash, stamp);
             }
         }
     }
@@ -627,7 +602,7 @@ impl<B: DownloadBackend> Debrief<B> {
 impl<B: DownloadBackend> Drop for Debrief<B> {
     fn drop(&mut self) {
         self.inner.closing.store(true, Ordering::SeqCst);
-        let _ = self.inner.shutdown.send(true);
+        self.inner.shutdown.send_replace(true);
         self.inner.prefetch_wake.notify_one();
     }
 }
@@ -652,9 +627,41 @@ impl<B: DownloadBackend> Inner<B> {
             .join(format!("{hash}.torrent"))
     }
 
-    fn spawn(self: &Arc<Self>, future: impl Future<Output = ()> + Send + 'static) {
+    fn spawn_abortable(
+        self: &Arc<Self>,
+        future: impl Future<Output = ()> + Send + 'static,
+    ) -> Option<tokio::task::AbortHandle> {
         let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-        tasks.spawn(future);
+        while tasks.try_join_next().is_some() {}
+        if self.closing() {
+            return None;
+        }
+        Some(tasks.spawn(future))
+    }
+
+    fn spawn(self: &Arc<Self>, future: impl Future<Output = ()> + Send + 'static) {
+        let _ = self.spawn_abortable(future);
+    }
+
+    async fn detached<T, F>(self: &Arc<Self>, body: F) -> Result<T, ServiceError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, ServiceError>> + Send + 'static,
+    {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let Some(abort) = self.spawn_abortable(async move {
+            let _ = sender.send(body.await);
+        }) else {
+            return Err(ServiceError::Stopped);
+        };
+        let mut shutdown = self.shutdown.subscribe();
+        tokio::select! {
+            result = receiver => result.unwrap_or(Err(ServiceError::Stopped)),
+            _ = shutdown.wait_for(|value| *value) => {
+                abort.abort();
+                Err(ServiceError::Stopped)
+            }
+        }
     }
 
     async fn start(
@@ -727,7 +734,7 @@ impl<B: DownloadBackend> Inner<B> {
 
     async fn shutdown(self: &Arc<Self>) {
         self.closing.store(true, Ordering::SeqCst);
-        let _ = self.shutdown.send(true);
+        self.shutdown.send_replace(true);
         self.prefetch_wake.notify_one();
         let mut tasks = {
             let mut guard = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
@@ -741,7 +748,12 @@ impl<B: DownloadBackend> Inner<B> {
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
         }
-        let _mutation = self.mutation.lock().await;
+        if tokio::time::timeout(SHUTDOWN_GRACE, self.mutation.lock())
+            .await
+            .is_err()
+        {
+            tracing::warn!("mutation still running after shutdown");
+        }
     }
 
     fn wake_prefetch(&self) {
@@ -801,21 +813,22 @@ impl<B: DownloadBackend> Inner<B> {
                 if current.run() == RunState::Paused {
                     return;
                 }
-                let Some(file) = current.file(key.idx).cloned() else {
-                    return;
-                };
-                let mut file = file;
-                file.progress = FileProgress::Failed(file_failure(&error));
-                let entry = current.upsert_file(file);
-                self.lock().entries.insert(key.hash, entry.clone());
-                if let Err(error) = self.store.save_torrent(&entry).await {
+                let reason = file_failure(&error);
+                if let Err(error) = self
+                    .update_file(key, |file| file.progress = FileProgress::Failed(reason))
+                    .await
+                {
                     tracing::warn!(%error, "startup failure persist");
                 }
             }
         }
     }
 
-    async fn set_progress(&self, key: FileKey, progress: FileProgress) -> Result<(), ServiceError> {
+    async fn update_file(
+        &self,
+        key: FileKey,
+        update: impl FnOnce(&mut CachedFile),
+    ) -> Result<(), ServiceError> {
         let entry = {
             let mut state = self.lock();
             let Some(entry) = state.entries.get(&key.hash).cloned() else {
@@ -824,7 +837,7 @@ impl<B: DownloadBackend> Inner<B> {
             let Some(mut file) = entry.file(key.idx).cloned() else {
                 return Ok(());
             };
-            file.progress = progress;
+            update(&mut file);
             let entry = entry.upsert_file(file);
             state.entries.insert(key.hash, entry.clone());
             entry
@@ -833,22 +846,12 @@ impl<B: DownloadBackend> Inner<B> {
         Ok(())
     }
 
+    async fn set_progress(&self, key: FileKey, progress: FileProgress) -> Result<(), ServiceError> {
+        self.update_file(key, |file| file.progress = progress).await
+    }
+
     async fn set_intent(&self, key: FileKey, intent: Intent) -> Result<(), ServiceError> {
-        let entry = {
-            let mut state = self.lock();
-            let Some(entry) = state.entries.get(&key.hash).cloned() else {
-                return Ok(());
-            };
-            let Some(mut file) = entry.file(key.idx).cloned() else {
-                return Ok(());
-            };
-            file.intent = intent;
-            let entry = entry.upsert_file(file);
-            state.entries.insert(key.hash, entry.clone());
-            entry
-        };
-        self.store.save_torrent(&entry).await?;
-        Ok(())
+        self.update_file(key, |file| file.intent = intent).await
     }
 
     async fn streams_listing(&self, content: &ContentRef) -> Vec<Offer> {
@@ -889,11 +892,12 @@ impl<B: DownloadBackend> Inner<B> {
             if state.evictions.contains_key(&hash) {
                 return Err(ServiceError::EvictBusy);
             }
-            if let (Some(reference), Some(layout)) =
-                (state.refs.get(&hash), state.layouts.get(&hash))
-            {
+            if paused(&state, hash) {
+                return Err(ServiceError::Paused);
+            }
+            if let Some(layout) = state.layouts.get(&hash) {
                 return Ok(Ready {
-                    reference: *reference,
+                    reference: BackendRef::new(hash),
                     layout: layout.clone(),
                 });
             }
@@ -925,13 +929,7 @@ impl<B: DownloadBackend> Inner<B> {
         _cell: Arc<Ensure>,
         guard: EnsureTaskGuard,
     ) {
-        let outcome = match self.do_ensure(&torrent).await {
-            Ok(ready) => EnsureOutcome::Ready {
-                reference: ready.reference,
-                layout: ready.layout,
-            },
-            Err(failure) => EnsureOutcome::Failed(failure),
-        };
+        let outcome = self.do_ensure(&torrent).await;
         guard.finish(outcome);
     }
 
@@ -961,7 +959,6 @@ impl<B: DownloadBackend> Inner<B> {
             .map_err(EnsureFailure::from)?;
         {
             let mut state = self.lock();
-            state.refs.insert(hash, reference);
             state.live_access.insert(hash, now());
         }
         let mut delay = if from_magnet {
@@ -974,14 +971,16 @@ impl<B: DownloadBackend> Inner<B> {
             if self.closing() {
                 let _ = self.backend.remove(&reference, false).await;
                 self.cleanup(hash, true).await;
-                return Err(EnsureFailure::Unavailable("shutting down".to_string()));
+                return Err(EnsureFailure::Backend(BackendError::Unavailable(
+                    "shutting down".to_string(),
+                )));
             }
             match self.backend.metadata(&reference).await {
                 Ok(Metadata::Ready(layout)) => break layout,
                 Ok(Metadata::Pending) => {}
                 Err(BackendError::NotFound) => {
                     self.cleanup(hash, true).await;
-                    return Err(EnsureFailure::Stopped);
+                    return Err(EnsureFailure::Backend(BackendError::Stopped));
                 }
                 Err(error) => {
                     self.cleanup(hash, false).await;
@@ -1010,7 +1009,7 @@ impl<B: DownloadBackend> Inner<B> {
             Err(error) => {
                 self.cleanup(hash, false).await;
                 return Err(match error {
-                    BackendError::NotFound => EnsureFailure::Stopped,
+                    BackendError::NotFound => EnsureFailure::Backend(BackendError::Stopped),
                     other => EnsureFailure::from(other),
                 });
             }
@@ -1022,24 +1021,41 @@ impl<B: DownloadBackend> Inner<B> {
                 message: error.to_string(),
             });
         }
+        let verifying = self
+            .backend
+            .status()
+            .await
+            .ok()
+            .and_then(|statuses| statuses.into_iter().find(|status| status.hash == hash))
+            .is_some_and(|status| status.phase == TorrentPhase::Verifying);
         {
             let mut state = self.lock();
             state.layouts.insert(hash, layout.clone());
-            state.verifying.remove(&hash);
+            if verifying {
+                state.verifying.insert(hash);
+            } else {
+                state.verifying.remove(&hash);
+            }
         }
         Ok(Ready { reference, layout })
     }
 
+    fn clear_ready(&self, hash: InfoHash) {
+        let mut state = self.lock();
+        state.layouts.remove(&hash);
+        state.verifying.remove(&hash);
+        state.live_access.remove(&hash);
+    }
+
     async fn cleanup(&self, hash: InfoHash, removed: bool) {
-        let reference = {
+        {
             let mut state = self.lock();
             state.layouts.remove(&hash);
             state.verifying.remove(&hash);
             state.live_access.remove(&hash);
-            state.refs.remove(&hash)
-        };
-        if !removed && let Some(reference) = reference {
-            let _ = self.backend.remove(&reference, false).await;
+        }
+        if !removed {
+            let _ = self.backend.remove(&BackendRef::new(hash), false).await;
         }
     }
 
@@ -1131,7 +1147,14 @@ impl<B: DownloadBackend> Inner<B> {
                 body: PlayBody::Empty,
             });
         }
-        let locator = self.backend.locate(&ready.reference, &chosen).await?;
+        let locator = match self.backend.locate(&ready.reference, &chosen).await {
+            Ok(locator) => locator,
+            Err(BackendError::NotFound) => {
+                self.clear_ready(hash);
+                return Err(ServiceError::Stopped);
+            }
+            Err(error) => return Err(ServiceError::from(error)),
+        };
         let guard = guard.expect("a GET selects a file");
         match locator {
             Locator::LocalPath(path) => {
@@ -1249,40 +1272,44 @@ impl<B: DownloadBackend> Inner<B> {
         }))
     }
 
-    async fn touch_file(&self, key: FileKey, preserve_intent: bool) -> Result<(), ServiceError> {
-        let _mutation = self.mutation.lock().await;
-        let entry = {
-            let state = self.lock();
-            state
-                .entries
-                .get(&key.hash)
-                .cloned()
-                .ok_or(ServiceError::NotFound)?
-        };
-        let mut file = entry.file(key.idx).cloned().ok_or(ServiceError::NotFound)?;
-        file.last_access = now();
-        if !preserve_intent {
-            file.intent = Intent::Playback;
-        }
-        let entry = entry.upsert_file(file);
-        self.lock().entries.insert(key.hash, entry.clone());
-        self.store.save_torrent(&entry).await?;
-        Ok(())
+    async fn touch_file(
+        self: &Arc<Self>,
+        key: FileKey,
+        preserve_intent: bool,
+    ) -> Result<(), ServiceError> {
+        let inner = self.clone();
+        self.detached(async move { inner.touch_file_locked(key, preserve_intent).await })
+            .await
     }
 
-    async fn touch_after_stream(&self, key: FileKey) {
+    async fn touch_file_locked(
+        &self,
+        key: FileKey,
+        preserve_intent: bool,
+    ) -> Result<(), ServiceError> {
         let _mutation = self.mutation.lock().await;
-        let entry = { self.lock().entries.get(&key.hash).cloned() };
-        let Some(entry) = entry else {
-            return;
-        };
-        let Some(mut file) = entry.file(key.idx).cloned() else {
-            return;
-        };
-        file.last_access = now();
-        let entry = entry.upsert_file(file);
-        self.lock().entries.insert(key.hash, entry.clone());
-        if let Err(error) = self.store.save_torrent(&entry).await {
+        self.update_file(key, |file| {
+            file.last_access = now();
+            if !preserve_intent {
+                file.intent = Intent::Playback;
+            }
+        })
+        .await
+    }
+
+    async fn touch_after_stream(self: &Arc<Self>, key: FileKey) {
+        let inner = self.clone();
+        let _ = self
+            .detached(async move {
+                inner.touch_after_stream_locked(key).await;
+                Ok(())
+            })
+            .await;
+    }
+
+    async fn touch_after_stream_locked(&self, key: FileKey) {
+        let _mutation = self.mutation.lock().await;
+        if let Err(error) = self.update_file(key, |file| file.last_access = now()).await {
             tracing::warn!(%error, "stream touch");
         }
     }
@@ -1295,9 +1322,17 @@ impl<B: DownloadBackend> Inner<B> {
         intent: Intent,
         admission: Intent,
     ) -> Result<ReadGuard, ServiceError> {
-        let _mutation = self.mutation.lock().await;
-        self.select_file_locked(descriptor, chosen, reference, intent, admission)
-            .await
+        let inner = self.clone();
+        let descriptor = descriptor.clone();
+        let chosen = chosen.clone();
+        let reference = *reference;
+        self.detached(async move {
+            let _mutation = inner.mutation.lock().await;
+            inner
+                .select_file_locked(&descriptor, &chosen, &reference, intent, admission)
+                .await
+        })
+        .await
     }
 
     async fn select_file_locked(
@@ -1331,11 +1366,11 @@ impl<B: DownloadBackend> Inner<B> {
             .filter(|entry| entry.hash() == hash)
             .find_map(|entry| entry.file(key.idx))
             .is_some_and(|file| file.progress == FileProgress::Complete);
+        let usage = DiskUsage {
+            free: self.free_space()?,
+        };
         let admission_plan = {
             let state = self.lock();
-            let usage = DiskUsage {
-                free: self.free_space()?,
-            };
             cache::admit(
                 &entries,
                 &live_snapshot(&state),
@@ -1371,61 +1406,79 @@ impl<B: DownloadBackend> Inner<B> {
             });
         }
         if skipped {
-            let purpose = match admission {
-                Intent::Playback => cache::Purpose::Playback,
-                Intent::Prefetch { .. } => cache::Purpose::Prefetch,
-            };
             loop {
+                let usage = DiskUsage {
+                    free: self.free_space()?,
+                };
                 let plan = {
                     let state = self.lock();
-                    let usage = DiskUsage {
-                        free: self.free_space()?,
-                    };
-                    cache::plan_eviction(
+                    cache::admit(
                         &entries_snapshot(&state),
                         &live_snapshot(&state),
                         &protect(&state),
                         usage,
                         self.config.limits(),
-                        ByteSize::new(chosen.len().get()),
-                        Some(hash),
-                        purpose,
+                        key,
+                        chosen.len(),
+                        backend_done,
+                        &admission,
                         now(),
                     )
                 };
-                match plan {
-                    cache::EvictionPlan::NothingNeeded => break,
-                    cache::EvictionPlan::Evict(hashes) => {
-                        let mut evicted = 0;
-                        for hash in hashes.into_vec() {
+                let outcome = plan.outcome;
+                let mut moved = 0;
+                for step in plan.steps {
+                    match step {
+                        AdmissionStep::Evict(hash) => {
                             if self.evict_locked(hash, EvictMode::Automatic).await?
                                 == EvictionResult::Evicted
                             {
-                                evicted += 1;
+                                moved += 1;
                             }
                         }
-                        if evicted == 0 {
-                            return Err(ServiceError::CacheFull);
+                        AdmissionStep::DropFile(key) => {
+                            self.drop_file_locked(key).await?;
+                            let gone = {
+                                let state = self.lock();
+                                state
+                                    .entries
+                                    .get(&key.hash)
+                                    .and_then(|entry| entry.file(key.idx))
+                                    .is_none()
+                            };
+                            if gone {
+                                moved += 1;
+                            }
                         }
                     }
-                    cache::EvictionPlan::Insufficient { .. } => {
-                        return Err(ServiceError::CacheFull);
-                    }
+                }
+                if let Err(error) = outcome {
+                    return Err(match error {
+                        cache::AdmissionError::CacheFull => ServiceError::CacheFull,
+                        cache::AdmissionError::NoDisk => ServiceError::NoDisk,
+                    });
+                }
+                if moved == 0 {
+                    return Err(ServiceError::CacheFull);
                 }
             }
         }
-        self.backend
-            .select(reference, &[chosen.idx])
-            .await
-            .map_err(|error| match error {
-                BackendError::NotFound => ServiceError::Stopped,
-                other => ServiceError::from(other),
-            })?;
+        if let Err(error) = self.backend.select(reference, &[chosen.idx]).await {
+            if matches!(error, BackendError::NotFound) {
+                self.clear_ready(hash);
+                return Err(ServiceError::Stopped);
+            }
+            return Err(ServiceError::from(error));
+        }
         let done_after = match self.backend.availability(reference, chosen).await {
             Ok(Availability::Complete) => true,
             Ok(Availability::Opaque { done }) => done,
             Ok(Availability::Pieces(map)) => {
                 map.readable_from(0, chosen.len().get() - 1) == chosen.len().get()
+            }
+            Err(BackendError::NotFound) => {
+                self.clear_ready(hash);
+                false
             }
             Err(_) => false,
         };
@@ -1501,7 +1554,20 @@ impl<B: DownloadBackend> Inner<B> {
         }
     }
 
-    async fn record_playback(&self, descriptor: &PlayDescriptor) -> Result<(), ServiceError> {
+    async fn record_playback(
+        self: &Arc<Self>,
+        descriptor: &PlayDescriptor,
+    ) -> Result<(), ServiceError> {
+        let inner = self.clone();
+        let descriptor = descriptor.clone();
+        self.detached(async move { inner.record_playback_locked(&descriptor).await })
+            .await
+    }
+
+    async fn record_playback_locked(
+        &self,
+        descriptor: &PlayDescriptor,
+    ) -> Result<(), ServiceError> {
         let Some(prefetch_config) = self.config.prefetch() else {
             return Ok(());
         };
@@ -1576,15 +1642,13 @@ impl<B: DownloadBackend> Inner<B> {
         let Some(gate) = EvictionGate::close(self.live.clone(), hash) else {
             return Ok(EvictionResult::Skipped);
         };
-        let reference = { self.lock().refs.get(&hash).cloned() };
+        let reference = BackendRef::new(hash);
         let outcome = async {
-            if let Some(reference) = &reference {
-                match self.backend.remove(reference, true).await {
-                    Ok(()) | Err(BackendError::NotFound) => {}
-                    Err(error) => return Err(ServiceError::from(error)),
-                }
+            match self.backend.remove(&reference, true).await {
+                Ok(()) | Err(BackendError::NotFound) => {}
+                Err(error) => return Err(ServiceError::from(error)),
             }
-            remove_cache_dir(self.cache_dir(), hash).await?;
+            let directory = remove_cache_dir(self.cache_dir(), hash).await;
             if mode == EvictMode::Manual {
                 let _ = tokio::fs::remove_file(self.torrent_path(hash)).await;
             }
@@ -1592,7 +1656,6 @@ impl<B: DownloadBackend> Inner<B> {
                 let mut state = self.lock();
                 state.entries.remove(&hash);
                 state.order.retain(|key| key.hash != hash);
-                state.refs.remove(&hash);
                 state.layouts.remove(&hash);
                 state.verifying.remove(&hash);
                 state.live_access.remove(&hash);
@@ -1608,7 +1671,7 @@ impl<B: DownloadBackend> Inner<B> {
                 }
             }
             self.store.delete_torrent(hash).await?;
-            Ok(())
+            directory
         }
         .await;
         drop(gate);
@@ -1628,14 +1691,16 @@ impl<B: DownloadBackend> Inner<B> {
         if { self.lock().file_readers.get(&key).copied().unwrap_or(0) } > 0 {
             return Ok(());
         }
-        let reference = { self.lock().refs.get(&key.hash).cloned() };
+        let reference = BackendRef::new(key.hash);
         let last = entry.files().count() == 1;
-        if let Some(reference) = &reference {
-            if last {
-                self.backend.remove(reference, false).await?;
-            } else {
-                self.backend.deselect(reference, &[key.idx]).await?;
-            }
+        let result = if last {
+            self.backend.remove(&reference, false).await
+        } else {
+            self.backend.deselect(&reference, &[key.idx]).await
+        };
+        match result {
+            Ok(()) | Err(BackendError::NotFound) => {}
+            Err(error) => return Err(ServiceError::from(error)),
         }
         let kept = entry.without_file(key.idx);
         {
@@ -1648,7 +1713,6 @@ impl<B: DownloadBackend> Inner<B> {
                 }
                 None => {
                     state.entries.remove(&key.hash);
-                    state.refs.remove(&key.hash);
                     state.layouts.remove(&key.hash);
                     state.verifying.remove(&key.hash);
                     state.live_access.remove(&key.hash);
@@ -1663,7 +1727,13 @@ impl<B: DownloadBackend> Inner<B> {
         Ok(())
     }
 
-    async fn pause(&self, hash: InfoHash) -> Result<(), ServiceError> {
+    async fn pause(self: &Arc<Self>, hash: InfoHash) -> Result<(), ServiceError> {
+        let inner = self.clone();
+        self.detached(async move { inner.pause_locked(hash).await })
+            .await
+    }
+
+    async fn pause_locked(&self, hash: InfoHash) -> Result<(), ServiceError> {
         let _mutation = self.mutation.lock().await;
         let entry = { self.lock().entries.get(&hash).cloned() }.ok_or(ServiceError::NotFound)?;
         {
@@ -1686,9 +1756,10 @@ impl<B: DownloadBackend> Inner<B> {
                     .collect()
             })
             .unwrap_or_default();
-        let reference = { self.lock().refs.get(&hash).cloned() };
-        if let Some(reference) = &reference {
-            self.backend.stop(reference).await?;
+        let reference = BackendRef::new(hash);
+        match self.backend.stop(&reference).await {
+            Ok(()) | Err(BackendError::NotFound) => {}
+            Err(error) => return Err(ServiceError::from(error)),
         }
         let mut entry = entry;
         let files: Vec<CachedFile> = entry.files().cloned().collect();
@@ -1715,6 +1786,12 @@ impl<B: DownloadBackend> Inner<B> {
     }
 
     async fn resume(self: &Arc<Self>, hash: InfoHash) -> Result<(), ServiceError> {
+        let inner = self.clone();
+        self.detached(async move { inner.resume_locked(hash).await })
+            .await
+    }
+
+    async fn resume_locked(self: &Arc<Self>, hash: InfoHash) -> Result<(), ServiceError> {
         let wanted = {
             let _mutation = self.mutation.lock().await;
             let entry =
@@ -1738,7 +1815,11 @@ impl<B: DownloadBackend> Inner<B> {
             let file = entry.file(wanted[0]).ok_or(ServiceError::NotFound)?;
             torrent_ref(entry, file)
         };
-        let ready = self.ensure_ready(&torrent).await?;
+        let ready = match self.ensure_ready(&torrent).await {
+            Ok(ready) => ready,
+            Err(ServiceError::Paused) => return Ok(()),
+            Err(error) => return Err(error),
+        };
         {
             let _mutation = self.mutation.lock().await;
             let current =
@@ -1746,14 +1827,46 @@ impl<B: DownloadBackend> Inner<B> {
             if current.run() == RunState::Paused {
                 return Ok(());
             }
-            self.backend.select(&ready.reference, &wanted).await?;
+            for idx in wanted {
+                let Some(file) = current.file(idx).cloned() else {
+                    continue;
+                };
+                let chosen = ready
+                    .layout
+                    .choose(&FileChoice::Exact(idx))
+                    .map_err(|_| ServiceError::MissingVideo)?;
+                let descriptor = PlayDescriptor {
+                    torrent: torrent_ref(&current, &file),
+                    origin: file.origin.clone(),
+                };
+                let intent = file.intent.clone();
+                match self
+                    .select_file_locked(
+                        &descriptor,
+                        &chosen,
+                        &ready.reference,
+                        intent.clone(),
+                        intent,
+                    )
+                    .await
+                {
+                    Ok(guard) => drop(guard),
+                    Err(error) => return Err(error),
+                }
+            }
             self.lock().live_access.insert(hash, now());
         }
         self.wake_prefetch();
         Ok(())
     }
 
-    async fn evict(&self, hash: InfoHash) -> Result<(), ServiceError> {
+    async fn evict(self: &Arc<Self>, hash: InfoHash) -> Result<(), ServiceError> {
+        let inner = self.clone();
+        self.detached(async move { inner.evict_locked_pub(hash).await })
+            .await
+    }
+
+    async fn evict_locked_pub(&self, hash: InfoHash) -> Result<(), ServiceError> {
         let _mutation = self.mutation.lock().await;
         {
             self.lock()
@@ -1846,8 +1959,16 @@ impl<B: DownloadBackend> Inner<B> {
                     bytes: file.len.get(),
                     downloaded,
                     progress: downloaded as f64 / file.len.get() as f64,
-                    peers: status.map(|status| status.peers).unwrap_or(0),
-                    speed: status.map(|status| status.speed).unwrap_or(0),
+                    peers: if is_paused {
+                        0
+                    } else {
+                        status.map(|status| status.peers).unwrap_or(0)
+                    },
+                    speed: if is_paused {
+                        0
+                    } else {
+                        status.map(|status| status.speed).unwrap_or(0)
+                    },
                     path: self
                         .cache_dir()
                         .join(hash.to_string())
@@ -1916,6 +2037,8 @@ impl<B: DownloadBackend> Inner<B> {
                 return Ok(());
             }
         };
+        let at = now();
+        let idle_release = self.config.idle_release();
         let ready: HashSet<InfoHash> = {
             let mut state = self.lock();
             let reported: HashSet<InfoHash> = statuses.iter().map(|status| status.hash).collect();
@@ -1931,12 +2054,54 @@ impl<B: DownloadBackend> Inner<B> {
                 .entries
                 .iter()
                 .filter(|(_, entry)| entry.run() == RunState::Active)
-                .filter(|(hash, _)| {
-                    state.refs.contains_key(hash) && state.layouts.contains_key(hash)
-                })
+                .filter(|(hash, _)| state.layouts.contains_key(hash))
                 .map(|(hash, _)| *hash)
                 .collect()
         };
+        let orphans: Vec<InfoHash> = {
+            let state = self.lock();
+            statuses
+                .iter()
+                .map(|status| status.hash)
+                .filter(|hash| !state.entries.contains_key(hash))
+                .filter(|hash| !state.ensures.contains_key(hash))
+                .filter(|hash| state.readers.get(hash).copied().unwrap_or(0) == 0)
+                .filter(|hash| state.pending.get(hash).copied().unwrap_or(0) == 0)
+                .filter(|hash| !state.evictions.contains_key(hash))
+                .filter(|hash| {
+                    let stamp = match (state.live_access.get(hash), state.direct_access.get(hash)) {
+                        (Some(live), Some(direct)) => Some((*live).max(*direct)),
+                        (Some(live), None) => Some(*live),
+                        (None, Some(direct)) => Some(*direct),
+                        (None, None) => None,
+                    };
+                    stamp.is_none_or(|stamp| at.since(stamp) > idle_release)
+                })
+                .collect()
+        };
+        for hash in orphans {
+            let still_orphan = {
+                let state = self.lock();
+                !state.entries.contains_key(&hash)
+                    && !state.ensures.contains_key(&hash)
+                    && state.readers.get(&hash).copied().unwrap_or(0) == 0
+                    && state.pending.get(&hash).copied().unwrap_or(0) == 0
+                    && !state.evictions.contains_key(&hash)
+            };
+            if !still_orphan {
+                continue;
+            }
+            match self.backend.remove(&BackendRef::new(hash), false).await {
+                Ok(()) | Err(BackendError::NotFound) => {
+                    let mut state = self.lock();
+                    state.layouts.remove(&hash);
+                    state.verifying.remove(&hash);
+                    state.live_access.remove(&hash);
+                    state.direct_access.remove(&hash);
+                }
+                Err(error) => tracing::warn!(%error, "maintenance orphan"),
+            }
+        }
         let entries = {
             let state = self.lock();
             entries_snapshot(&state)
@@ -1964,30 +2129,38 @@ impl<B: DownloadBackend> Inner<B> {
             &protect,
             usage,
             self.config.limits(),
-            self.config.idle_release(),
-            now(),
+            idle_release,
+            at,
         );
         for action in &actions {
             match action {
                 Action::MarkComplete(key) => {
-                    self.set_progress(*key, FileProgress::Complete).await?;
+                    if let Err(error) = self.set_progress(*key, FileProgress::Complete).await {
+                        tracing::warn!(%error, "maintenance mark");
+                    }
                 }
                 Action::Fail(key, reason) => {
-                    self.set_progress(*key, FileProgress::Failed(reason.clone()))
-                        .await?;
+                    if let Err(error) = self
+                        .set_progress(*key, FileProgress::Failed(reason.clone()))
+                        .await
+                    {
+                        tracing::warn!(%error, "maintenance fail");
+                    }
                 }
-                Action::Demote(key) => self.set_intent(*key, Intent::Playback).await?,
+                Action::Demote(key) => {
+                    if let Err(error) = self.set_intent(*key, Intent::Playback).await {
+                        tracing::warn!(%error, "maintenance demote");
+                    }
+                }
                 _ => {}
             }
         }
         for action in actions {
             match action {
                 Action::Park(hash) => {
-                    let reference = { self.lock().refs.get(&hash).cloned() };
-                    if let Some(reference) = reference
-                        && let Err(error) = self.backend.stop(&reference).await
-                    {
-                        tracing::warn!(%error, "park");
+                    match self.backend.stop(&BackendRef::new(hash)).await {
+                        Ok(()) | Err(BackendError::NotFound) => {}
+                        Err(error) => tracing::warn!(%error, "park"),
                     }
                     let mut state = self.lock();
                     state.live_access.remove(&hash);
@@ -2003,26 +2176,20 @@ impl<B: DownloadBackend> Inner<B> {
                         tracing::warn!(%error, "maintenance drop");
                     }
                 }
-                Action::StopAll(hash) => {
-                    let reference = { self.lock().refs.get(&hash).cloned() };
-                    if let Some(reference) = reference
-                        && let Err(error) = self.backend.stop(&reference).await
-                    {
-                        tracing::warn!(%error, "maintenance stop");
-                    }
-                }
+                Action::StopAll(hash) => match self.backend.stop(&BackendRef::new(hash)).await {
+                    Ok(()) | Err(BackendError::NotFound) => {}
+                    Err(error) => tracing::warn!(%error, "maintenance stop"),
+                },
                 Action::WakePrefetch => self.wake_prefetch(),
                 _ => {}
             }
         }
         {
             let mut state = self.lock();
-            let cutoff = now();
-            let idle = self.config.idle_release();
             let readers = state.readers.clone();
-            state
-                .direct_access
-                .retain(|hash, at| readers.contains_key(hash) || cutoff.since(*at) <= idle);
+            state.direct_access.retain(|hash, stamp| {
+                readers.contains_key(hash) || at.since(*stamp) <= idle_release
+            });
         }
         Ok(())
     }
@@ -2171,6 +2338,9 @@ impl<B: DownloadBackend> Inner<B> {
                     if sender.is_closed() {
                         return Ok(());
                     }
+                    if inner.closing() {
+                        return Err(std::io::Error::other("shutting down"));
+                    }
                     let take = CHUNK.min(remaining as usize);
                     let slice = &mut buffer[..take];
                     handle.read_exact(slice).await?;
@@ -2216,7 +2386,7 @@ impl<B: DownloadBackend> Inner<B> {
     }
 
     async fn backend_producer(
-        &self,
+        self: &Arc<Self>,
         hash: InfoHash,
         reference: BackendRef,
         chosen: ChosenFile,
@@ -2231,7 +2401,13 @@ impl<B: DownloadBackend> Inner<B> {
         let mut backoff = MIN_BACKOFF;
         let mut last_status: Option<tokio::time::Instant> = None;
         while position <= end {
-            if sender.is_closed() || self.closing() {
+            if sender.is_closed() {
+                return;
+            }
+            if self.closing() {
+                let _ = sender
+                    .send(Err(std::io::Error::other("shutting down")))
+                    .await;
                 return;
             }
             let mut available = piece_map
@@ -2246,6 +2422,13 @@ impl<B: DownloadBackend> Inner<B> {
                     }
                     Ok(Availability::Opaque { done: true }) => available = end - position + 1,
                     Ok(Availability::Opaque { done: false }) => available = 0,
+                    Err(BackendError::NotFound) => {
+                        self.clear_ready(hash);
+                        let _ = sender
+                            .send(Err(std::io::Error::other("torrent stopped")))
+                            .await;
+                        return;
+                    }
                     Err(error) => {
                         let _ = sender
                             .send(Err(std::io::Error::other(error.to_string())))
@@ -2261,6 +2444,7 @@ impl<B: DownloadBackend> Inner<B> {
                     if let Ok(statuses) = self.backend.status().await {
                         let current = statuses.iter().find(|status| status.hash == hash);
                         if current.is_none_or(|status| status.stopped) {
+                            self.clear_ready(hash);
                             let _ = sender
                                 .send(Err(std::io::Error::other("torrent stopped")))
                                 .await;
@@ -2337,12 +2521,11 @@ impl<B: DownloadBackend> Inner<B> {
                         return Err(());
                     }
                     Err(BackendError::NotFound) => {
-                        tokio::select! {
-                            _ = tokio::time::sleep(delay) => {}
-                            _ = sender.closed() => return Err(()),
-                        }
-                        delay = (delay * 2).min(FILE_OPEN_BACKOFF);
-                        continue;
+                        self.clear_ready(hash);
+                        let _ = sender
+                            .send(Err(std::io::Error::other("torrent stopped")))
+                            .await;
+                        return Err(());
                     }
                     Err(error) => {
                         let _ = sender
@@ -2379,38 +2562,59 @@ impl<B: DownloadBackend> Inner<B> {
     }
 
     async fn mark_complete_if_backend_done(
-        &self,
+        self: &Arc<Self>,
         hash: InfoHash,
         reference: &BackendRef,
         chosen: &ChosenFile,
     ) {
-        if !matches!(
-            self.backend.availability(reference, chosen).await,
-            Ok(Availability::Complete)
-        ) {
-            return;
+        let inner = self.clone();
+        let reference = *reference;
+        let chosen = chosen.clone();
+        let _ = self
+            .detached(async move { inner.mark_complete_locked(hash, &reference, &chosen).await })
+            .await;
+    }
+
+    async fn mark_complete_locked(
+        &self,
+        hash: InfoHash,
+        reference: &BackendRef,
+        chosen: &ChosenFile,
+    ) -> Result<(), ServiceError> {
+        match self.backend.availability(reference, chosen).await {
+            Ok(Availability::Complete) => {}
+            Err(BackendError::NotFound) => {
+                self.clear_ready(hash);
+                return Ok(());
+            }
+            _ => return Ok(()),
         }
         let _mutation = self.mutation.lock().await;
-        let entry = { self.lock().entries.get(&hash).cloned() };
-        let Some(entry) = entry else {
-            return;
+        let already = {
+            let state = self.lock();
+            state
+                .entries
+                .get(&hash)
+                .and_then(|entry| entry.file(chosen.idx))
+                .is_some_and(|file| file.progress == FileProgress::Complete)
         };
-        let Some(file) = entry.file(chosen.idx).cloned() else {
-            return;
-        };
-        if file.progress == FileProgress::Complete {
-            return;
+        if already {
+            return Ok(());
         }
-        let mut file = file;
-        file.progress = FileProgress::Complete;
-        let entry = entry.upsert_file(file);
-        self.lock().entries.insert(hash, entry.clone());
-        if let Err(error) = self.store.save_torrent(&entry).await {
+        let key = FileKey {
+            hash,
+            idx: chosen.idx,
+        };
+        if let Err(error) = self
+            .update_file(key, |file| file.progress = FileProgress::Complete)
+            .await
+        {
             tracing::warn!(%error, "mark complete");
-            return;
+            return Ok(());
         }
         drop(_mutation);
         self.wake_prefetch();
+        Ok(())
     }
 }
 
@@ -2435,10 +2639,7 @@ async fn wait_ensure(
             return Err(ServiceError::Stopped);
         }
     };
-    match outcome {
-        EnsureOutcome::Ready { reference, layout } => Ok(Ready { reference, layout }),
-        EnsureOutcome::Failed(failure) => Err(failure.into()),
-    }
+    outcome.map_err(ServiceError::from)
 }
 
 async fn open_cached_file(
@@ -2494,7 +2695,9 @@ async fn remove_cache_dir(cache_dir: &Path, hash: InfoHash) -> Result<(), Servic
     let directory = cache_dir.join(hash.to_string());
     match tokio::fs::symlink_metadata(&directory).await {
         Ok(metadata) if metadata.file_type().is_dir() => {}
-        Ok(_) | Err(_) => return Ok(()),
+        Ok(_) => return Err(ServiceError::UnsafePath),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(ServiceError::Io(error)),
     }
     let Ok(real_cache) = tokio::fs::canonicalize(cache_dir).await else {
         return Ok(());
@@ -2515,28 +2718,18 @@ async fn remove_cache_dir(cache_dir: &Path, hash: InfoHash) -> Result<(), Servic
     }
 }
 
-impl From<EnsureFailure> for ServiceError {
-    fn from(value: EnsureFailure) -> Self {
-        match value {
-            EnsureFailure::NotFound => Self::NotFound,
-            EnsureFailure::UnsafePath => Self::UnsafePath,
-            EnsureFailure::Stopped => Self::Stopped,
-            EnsureFailure::ForeignTorrent => Self::ForeignTorrent,
-            EnsureFailure::Unavailable(message) => Self::Backend(message),
-            EnsureFailure::MetadataTimeout => Self::MetadataTimeout,
-            EnsureFailure::Io { kind, message } => Self::Io(std::io::Error::new(kind, message)),
-        }
+impl From<BackendError> for EnsureFailure {
+    fn from(value: BackendError) -> Self {
+        Self::Backend(value)
     }
 }
 
-impl From<BackendError> for EnsureFailure {
-    fn from(value: BackendError) -> Self {
+impl From<EnsureFailure> for ServiceError {
+    fn from(value: EnsureFailure) -> Self {
         match value {
-            BackendError::Unavailable(message) => Self::Unavailable(message),
-            BackendError::NotFound => Self::NotFound,
-            BackendError::UnsafePath => Self::UnsafePath,
-            BackendError::Stopped => Self::Stopped,
-            BackendError::ForeignTorrent => Self::ForeignTorrent,
+            EnsureFailure::Backend(error) => Self::from(error),
+            EnsureFailure::MetadataTimeout => Self::MetadataTimeout,
+            EnsureFailure::Io { kind, message } => Self::Io(std::io::Error::new(kind, message)),
         }
     }
 }

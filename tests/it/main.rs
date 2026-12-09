@@ -7,5 +7,6 @@ mod playback;
 mod prefetch;
 mod qbit;
 mod restart;
+mod service;
 mod streams;
 mod support;
