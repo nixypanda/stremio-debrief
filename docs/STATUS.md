@@ -19,22 +19,22 @@ Used: 0 / 10
 
 | Task | State | Notes |
 |---|---|---|
-| T0.1 Cargo.toml | todo | |
-| T0.2 flake.nix | todo | |
-| T0.3 module skeleton | todo | |
-| T0.4 scripts + it skeleton | todo | |
-| T1.1 core/torrent | todo | |
-| T1.2 core/stremio | todo | golden link fixture |
-| T1.3 core/cache | todo | |
-| T1.4 core/prefetch | todo | |
-| T2.1 config | todo | |
-| T2.2 store | todo | |
-| T3.1 addons | todo | |
-| T4.1 backend trait + FakeBackend | todo | |
-| T4.2 qBittorrent backend + L3 | todo | verify API facts first |
+| T0.1 Cargo.toml | done | |
+| T0.2 flake.nix | done | |
+| T0.3 module skeleton | done | |
+| T0.4 scripts + it skeleton | done | |
+| T1.1 core/torrent | done | |
+| T1.2 core/stremio | done | golden link fixture |
+| T1.3 core/cache | done | |
+| T1.4 core/prefetch | done | |
+| T2.1 config | review | |
+| T2.2 store | review | |
+| T3.1 addons | review | |
+| T4.1 backend trait + FakeBackend | done | |
+| T4.2 qBittorrent backend + L3 | review | verify API facts first |
 | T5.1 service | todo | |
 | T6.1 http | todo | |
-| T6.2 templates/assets | todo | |
+| T6.2 templates/assets | done | |
 | T6.3 main | todo | |
 | T7.x L2 suite | todo | |
 | T8.1 parity targets | todo | |
