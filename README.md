@@ -22,7 +22,7 @@ instead of an embedded Node engine.
 - Keeps a cache bounded by `maxCacheBytes` and reserved free space
   `minFreeBytes`; completed least-recently-used torrents are evicted first,
   active readers and unfinished downloads are protected.
-- Prefetches numbered next episodes when a metadata source is configured.
+- Prefetches numbered next episodes when a source's manifest serves `meta`.
 - Provides a dashboard and guide at `/<token>/`, plus `downloads.json` and
   `sources.json` status endpoints.
 
@@ -260,15 +260,16 @@ recognized. Only the token, the URL and the configuration carry over.
 nix develop          # Rust toolchain, sqlite, qbittorrent-nox, nodejs, nixfmt
 scripts/check.sh     # rustfmt, clippy -D warnings, core purity, comment quota, cargo test
 cargo test
-cargo test --test it -- --ignored   # L3: needs qbittorrent-nox in PATH
+cargo test --test it -- --ignored   # L3+L4: needs qbittorrent-nox, node and STREMIO_LOCAL_DEBRID_SRC
 nix build
 nix flake check
 nix fmt
 ```
 
 The integration suite uses self-generated torrents and local mock servers on
-`127.0.0.1` only. The ignored qBittorrent L3 tests start throwaway instances;
-no public tracker, DHT or real addon is used.
+`127.0.0.1` only. The ignored tests include the qBittorrent L3 adapter and the
+L4 differential suite against the Node app (requires `node` and
+`STREMIO_LOCAL_DEBRID_SRC`); no public tracker, DHT or real addon is used.
 
 ## Troubleshooting
 

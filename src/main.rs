@@ -46,7 +46,13 @@ impl std::error::Error for StartupError {}
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let filter = if std::env::var_os("RUST_LOG").is_some_and(|value| !value.is_empty()) {
+        tracing_subscriber::EnvFilter::from_default_env()
+    } else {
+        tracing_subscriber::EnvFilter::new("info")
+    };
     tracing_subscriber::fmt()
+        .with_env_filter(filter)
         .with_ansi(std::io::stdout().is_terminal())
         .init();
     match run().await {

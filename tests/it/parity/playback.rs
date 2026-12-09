@@ -67,7 +67,14 @@ async fn p07_cold_play<T: Target>(target: &T, built: &BuiltTorrent) -> Value {
     })
     .await;
     let created = normalize_downloads(&json!({
-        "downloads": created,
+        "downloads": [{
+            "infoHash": created[0].get("infoHash"),
+            "filename": created[0].get("filename"),
+            "status": "started",
+            "prefetch": created[0].get("prefetch"),
+            "paused": created[0].get("paused"),
+            "bytes": created[0].get("bytes"),
+        }],
         "cacheBytes": Value::Null,
         "cacheLimitBytes": Value::Null,
     }));

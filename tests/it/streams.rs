@@ -22,6 +22,7 @@ use stremio_debrief::core::torrent::{
 use super::support::Reply;
 use super::support::mock_addon::MockAddon;
 use super::support::server::{SourceSpec, TestConfig, TestSeed, TestServer};
+use super::support::server::{descriptor_for_file, seed_of};
 use super::support::torrent_builder::{TorrentBuilder, content};
 
 fn link_of(stream: &Value) -> &str {
@@ -177,6 +178,55 @@ async fn p02_token_cors_options_and_methods() {
         unknown.json::<Value>().await.unwrap(),
         json!({ "error": "Not found." })
     );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn p02_route_path_lengths_table() {
+    let server = TestServer::start(TestConfig::default()).await;
+    let cases = [
+        ("", 200),
+        ("manifest.json", 200),
+        ("manifest.json/extra", 404),
+        ("stream/movie/tt1.json", 200),
+        ("stream/movie/tt1.json/extra", 404),
+        ("stream/movie/tt1", 404),
+        ("assets/logo.png", 200),
+        ("assets/logo.png/extra", 404),
+        ("assets/missing.png", 404),
+        ("downloads.json", 200),
+        ("downloads.json/extra", 200),
+        ("sources.json", 200),
+        ("sources.json/extra", 200),
+        ("configure", 200),
+        ("configure/extra", 200),
+        ("guide", 200),
+        ("guide/extra", 200),
+        ("play", 404),
+    ];
+    for (path, status) in cases {
+        let response = server.get(path).await;
+        assert_eq!(response.status().as_u16(), status, "{path}");
+    }
+
+    let video = content(15, 40_000);
+    let built = TorrentBuilder::new("routes").single(video.clone()).build();
+    let hash = server.fake().seed(seed_of(&built));
+    server.place_torrent(&built).await;
+    server.fake().complete_file(hash, FileIdx::new(0));
+    let play = server.play_url(&descriptor_for_file(hash, 0, "video.mp4"), None);
+    let plain = server.client().get(&play).send().await.unwrap();
+    assert_eq!(plain.status(), reqwest::StatusCode::OK);
+    let body = plain.bytes().await.unwrap();
+    assert_eq!(body.as_ref(), video.as_slice());
+    let extra = server
+        .client()
+        .get(format!("{play}/anything/extra"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(extra.status(), reqwest::StatusCode::OK);
+    assert_eq!(extra.bytes().await.unwrap(), body);
     server.shutdown().await;
 }
 

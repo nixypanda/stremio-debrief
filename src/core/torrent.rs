@@ -491,6 +491,8 @@ pub enum RangeRequest {
     Partial(ByteRange),
 }
 
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
 impl RangeRequest {
     pub fn parse(header: Option<&str>, len: ByteLen) -> Result<Self, Unsatisfiable> {
         let size = len.get();
@@ -523,6 +525,9 @@ impl RangeRequest {
         } else {
             size - 1
         };
+        if start > MAX_SAFE_INTEGER || end > MAX_SAFE_INTEGER {
+            return Err(Unsatisfiable);
+        }
         if start >= size || end < start {
             return Err(Unsatisfiable);
         }
@@ -1208,6 +1213,13 @@ mod tests {
             (Some("bytes=0-18446744073709551615"), 100, Some(RangeRequest::Partial(range(0, 99)))),
             (Some("bytes=0-9007199254740992"), 100, Some(RangeRequest::Partial(range(0, 99)))),
             (Some("bytes=9007199254740992-"), 100, None),
+            (Some("bytes=0-"), 9007199254740992, Some(RangeRequest::Partial(range(0, 9007199254740991)))),
+            (Some("bytes=0-"), 18014398509481984, None),
+            (Some("bytes=9007199254740992-"), 18014398509481984, None),
+            (Some("bytes=9007199254740991-9007199254740991"), 18014398509481984, Some(RangeRequest::Partial(range(9007199254740991, 9007199254740991)))),
+            (Some("bytes=0-9007199254740991"), 18014398509481984, Some(RangeRequest::Partial(range(0, 9007199254740991)))),
+            (Some("bytes=0-9007199254740992"), 18014398509481984, None),
+            (Some("bytes=-1"), 18014398509481984, None),
             (Some("bytes=-999999999999999999999999"), 100, Some(RangeRequest::Partial(range(0, 99)))),
             (Some("bytes=999999999999999999999999-"), 100, None),
             (Some("bytes=0-0"), 1, Some(RangeRequest::Partial(range(0, 0)))),

@@ -91,7 +91,11 @@ stremio-debrief/
 │  │  └─ qbittorrent.rs  # QbitBackend
 │  ├─ addons.rs          # HTTP: manifests, /stream, /meta, .torrent download; DTO → core parse
 │  ├─ store.rs           # SQLite: TorrentEntry & PlaybackCursor persistence
-│  ├─ service.rs         # Debrief<B>: live state, serialized mutations, executes core actions, loops
+│  ├─ service/
+│  │  ├─ mod.rs          # Debrief<B>: live state, serialized mutations, executes core actions
+│  │  ├─ streaming.rs    # playback path: ensure, piece waits, chunk delivery
+│  │  └─ maintenance.rs  # maintenance loop, eviction, idle release
+│  ├─ ui.rs              # askama dashboard and guide rendering
 │  └─ http.rs            # axum router, DTOs, range responses, dashboard
 └─ tests/it/
    ├─ main.rs            # mod support; mod streams; mod playback; mod admin; mod prefetch; mod cache; mod parity;
@@ -99,14 +103,14 @@ stremio-debrief/
    └─ *.rs
 ```
 
-Expected size: about 2.5–3.5k lines of Rust excluding tests.
+Size: about 10.6k lines of Rust excluding tests.
 
 ## 3. Dependencies
 
 | Crate | Use | Notes |
 |---|---|---|
 | `tokio` (rt-multi-thread, macros, fs, time, sync, signal, net, io-util) | runtime | shell only |
-| `axum`, `tower-http` 0.6 (cors, trace) | HTTP server | shell only |
+| `axum` | HTTP server | shell only |
 | `http-body` 1 | `PlayStream` implements `Body` for the streaming response | shell only; already in axum's graph (CONTEXT decision 17) |
 | `reqwest` (rustls, json, multipart, cookies, stream, gzip) | addons and qBittorrent | shell only |
 | `sqlx` 0.9.x (`runtime-tokio`, `sqlite-unbundled`, `migrate`, `macros`) | SQLite executor and migrations | `default-features = false` |
@@ -115,7 +119,7 @@ Expected size: about 2.5–3.5k lines of Rust excluding tests.
 | `serde`, `serde_json` | DTOs, config | core may derive `Serialize` for snapshots but parses through `try_from` |
 | `url` | URLs | core OK |
 | `thiserror` | error enums | core OK |
-| `tracing`, `tracing-subscriber` | logging | |
+| `tracing`, `tracing-subscriber` (env-filter) | logging: `RUST_LOG`, default `info` | |
 | `askama` | dashboard templates | |
 | `hmac`, `sha2`, `sha1`, `subtle`, `base64`, `data-encoding` | play-link signing, info hashes, base32 | pure, core OK |
 | `rustix` (fs) | `statvfs` for free space | shell only |
@@ -239,7 +243,7 @@ pub fn parse_torrent_file(bytes: &[u8]) -> Result<MetaInfo, TorrentFileError>;  
 pub fn parse_magnet(uri: &str) -> Result<TorrentRefParts, MagnetError>;        // xt=urn:btih, tr=, ws=
 
 pub enum RelPathError { Empty, Unsafe }
-pub enum LayoutError { InvalidPieceLength, Empty, TooLarge, UnsafePath }
+pub enum LayoutError { InvalidPieceLength, Empty, TooLarge }
 pub enum ChooseError { NoVideo, UnknownFile }
 ```
 
@@ -260,7 +264,7 @@ file whose extension is in the table and whose name does not match
 `ChooseError::NoVideo` for no video and for an explicitly requested
 zero-length file, `UnknownFile` for an index that is not in the layout.
 `TorrentLayout::new` computes cumulative offsets; an overflow is
-`LayoutError::TooLarge`, an invalid path `UnsafePath`, no files `Empty`.
+`LayoutError::TooLarge`, no files is `Empty`.
 
 **`PieceMap`** stores `have` as `Vec<bool>` (one flag per whole-torrent piece),
 not a bit-vector crate.

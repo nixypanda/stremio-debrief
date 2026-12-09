@@ -532,11 +532,12 @@ tests can shrink them.
   a local seeding client. No test contacts a public tracker, DHT, public swarm,
   Torrentio or any real addon. qBittorrent test profiles disable DHT, LSD, PeX
   and UPnP and bind to loopback only.
-- The **optional manual smoke test** (§7.6) may only use **Creative Commons–
-  licensed media** from an official distributor. Examples: Blender Foundation
-  open movies (*Big Buck Bunny*, *Sintel*, *Tears of Steel*, CC BY). Use the
-  torrent the rights holder publishes. Record the title, licence and source URL
-  in `tests/smoke/CONTENT.md`. Never use any other content, never use a real
+- The **optional manual smoke test** (§7.6) is not provided; add these files
+  if you run one. It may only use **Creative Commons–licensed media** from an
+  official distributor. Examples: Blender Foundation open movies (*Big Buck
+  Bunny*, *Sintel*, *Tears of Steel*, CC BY). Use the torrent the rights
+  holder publishes. Record the title, licence and source URL in
+  `tests/smoke/CONTENT.md`. Never use any other content, never use a real
   Torrentio query, and never commit downloaded media.
 
 ### 7.2 Levels
@@ -651,11 +652,12 @@ an L4 differential version.
 
 ### 7.6 Manual smoke test (optional, CC content only)
 
-`tests/smoke/README.md`: with the user's consent, on a dev machine (not in
-CI), add a **Creative Commons** title (§7.1) through a `MockAddon` stream that
-points at the rights holder's official torrent, then play it through the real
-stack on a TV. This checks real-swarm behaviour that loopback tests can't
-cover. It is never automated and never runs against Torrentio.
+Not provided. If you add one, `tests/smoke/README.md` should describe it:
+with the user's consent, on a dev machine (not in CI), add a **Creative
+Commons** title (§7.1) through a `MockAddon` stream that points at the rights
+holder's official torrent, then play it through the real stack on a TV. This
+checks real-swarm behaviour that loopback tests can't cover. It is never
+automated and never runs against Torrentio.
 
 ### 7.7 Exit criteria for "parity reached"
 

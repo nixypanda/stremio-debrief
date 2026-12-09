@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -117,32 +115,6 @@ pub trait Target {
     async fn get(&self, path: &str) -> reqwest::Response {
         self.client()
             .get(self.url(path))
-            .send()
-            .await
-            .expect("the target answers")
-    }
-
-    async fn head(&self, path: &str) -> reqwest::Response {
-        self.client()
-            .head(self.url(path))
-            .send()
-            .await
-            .expect("the target answers")
-    }
-
-    async fn get_range(&self, path: &str, range: &str) -> reqwest::Response {
-        self.client()
-            .get(self.url(path))
-            .header(reqwest::header::RANGE, range)
-            .send()
-            .await
-            .expect("the target answers")
-    }
-
-    async fn head_range(&self, path: &str, range: &str) -> reqwest::Response {
-        self.client()
-            .head(self.url(path))
-            .header(reqwest::header::RANGE, range)
             .send()
             .await
             .expect("the target answers")

@@ -752,7 +752,7 @@ impl DownloadBackend for QbitBackend {
 }
 
 fn network(error: reqwest::Error) -> BackendError {
-    BackendError::Unavailable(error.to_string())
+    BackendError::Unavailable(error.without_url().to_string())
 }
 
 fn io(error: std::io::Error) -> BackendError {
@@ -1380,5 +1380,21 @@ mod tests {
             panic!("expected a local path");
         };
         assert_eq!(path, complete);
+    }
+
+    #[tokio::test]
+    async fn qbit_network_error_hides_url_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = QbitBackend::new(
+            Url::parse("http://127.0.0.1:1/?apikey=super-secret").unwrap(),
+            None,
+            String::new(),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let error = backend.status().await.unwrap_err();
+        let message = error.to_string();
+        assert!(!message.contains("super-secret"), "{message}");
+        assert!(!message.contains("apikey"), "{message}");
     }
 }

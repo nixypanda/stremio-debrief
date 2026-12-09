@@ -102,6 +102,11 @@ prefetch + reuse existing qBittorrent", hence this project.
     already in axum's graph), so `PlayStream` can implement
     `http_body::Body` over a `tokio::sync::mpsc::Receiver` and `PlayBody` can
     stay `'static`. No other crate is added for this.
+18. **Log filtering:** `tracing-subscriber` is built with its `env-filter`
+    feature so `RUST_LOG` is honoured through `EnvFilter`; the default level
+    is `info` when `RUST_LOG` is unset or empty. Errors and log lines never
+    carry the backend URL (reqwest errors are stripped with `without_url`),
+    and the addon token must not appear in logs at any enabled level.
 
 ## Former proposals (approved by the user)
 
