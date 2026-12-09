@@ -1,4 +1,5 @@
 use super::*;
+use crate::backend::BackendStream;
 
 impl<B: DownloadBackend> Inner<B> {
     pub(super) fn spawn_direct_producer(
@@ -59,9 +60,37 @@ impl<B: DownloadBackend> Inner<B> {
         let (start, end) = range_bounds(&range);
         let inner = self.clone();
         self.spawn(async move {
-            inner
-                .backend_producer(hash, reference, chosen, path, range, sender)
-                .await;
+            if inner.closing() || sender.is_closed() {
+                return;
+            }
+            let mut shutdown = inner.shutdown.subscribe();
+            let opened = tokio::select! {
+                opened = inner.backend.open_stream(&reference, &chosen, start) => Some(opened),
+                _ = sender.closed() => None,
+                _ = shutdown.wait_for(|value| *value) => None,
+            };
+            let Some(opened) = opened else {
+                return;
+            };
+            match opened {
+                Ok(Some(stream)) => {
+                    inner
+                        .stream_producer(hash, reference, chosen, stream, range, sender)
+                        .await;
+                }
+                Ok(None) => {
+                    inner
+                        .backend_producer(hash, reference, chosen, path, range, sender)
+                        .await;
+                }
+                Err(BackendError::NotFound) => {
+                    inner.clear_ready(hash);
+                    inner.send_error(&sender, "torrent stopped").await;
+                }
+                Err(error) => {
+                    inner.send_error(&sender, error.to_string()).await;
+                }
+            }
             drop(guard);
         });
         PlayStream::new(receiver, end - start + 1)
@@ -118,29 +147,11 @@ impl<B: DownloadBackend> Inner<B> {
                 let due = last_status.is_none_or(|at| at.elapsed() >= MAX_BACKOFF);
                 if due {
                     last_status = Some(tokio::time::Instant::now());
-                    if let Ok(statuses) = self.backend.status().await {
-                        let current = statuses.iter().find(|status| status.hash == hash);
-                        match current {
-                            None => {
-                                self.clear_ready(hash);
-                                let _ = sender
-                                    .send(Err(std::io::Error::other("torrent stopped")))
-                                    .await;
-                                return;
-                            }
-                            Some(status) if status.stopped => {
-                                let since =
-                                    stopped_since.get_or_insert_with(tokio::time::Instant::now);
-                                if since.elapsed() >= STOPPED_GRACE {
-                                    self.clear_ready(hash);
-                                    let _ = sender
-                                        .send(Err(std::io::Error::other("torrent stopped")))
-                                        .await;
-                                    return;
-                                }
-                            }
-                            Some(_) => stopped_since = None,
-                        }
+                    if self
+                        .stopped_or_gone(hash, &sender, &mut stopped_since)
+                        .await
+                    {
+                        return;
                     }
                 }
                 tokio::select! {
@@ -182,6 +193,118 @@ impl<B: DownloadBackend> Inner<B> {
                 return;
             }
             position += take;
+        }
+        self.mark_complete_if_backend_done(hash, &reference, &chosen)
+            .await;
+    }
+
+    async fn stopped_or_gone(
+        &self,
+        hash: InfoHash,
+        sender: &ChunkSender,
+        stopped_since: &mut Option<tokio::time::Instant>,
+    ) -> bool {
+        let Ok(statuses) = self.backend.status().await else {
+            return false;
+        };
+        match statuses.iter().find(|status| status.hash == hash) {
+            None => {
+                self.clear_ready(hash);
+                let _ = sender
+                    .send(Err(std::io::Error::other("torrent stopped")))
+                    .await;
+                true
+            }
+            Some(status) if status.stopped => {
+                let since = stopped_since.get_or_insert_with(tokio::time::Instant::now);
+                if since.elapsed() >= STOPPED_GRACE {
+                    self.clear_ready(hash);
+                    let _ = sender
+                        .send(Err(std::io::Error::other("torrent stopped")))
+                        .await;
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(_) => {
+                *stopped_since = None;
+                false
+            }
+        }
+    }
+
+    async fn stream_producer(
+        self: &Arc<Self>,
+        hash: InfoHash,
+        reference: BackendRef,
+        chosen: ChosenFile,
+        mut stream: BackendStream,
+        range: RangeRequest,
+        sender: ChunkSender,
+    ) {
+        enum Step {
+            Read(std::io::Result<usize>),
+            Closed,
+            Tick,
+        }
+        let (start, end) = range_bounds(&range);
+        let mut remaining = end - start + 1;
+        let mut buffer = vec![0u8; CHUNK];
+        let mut stopped_since: Option<tokio::time::Instant> = None;
+        let mut tick = tokio::time::interval(MAX_BACKOFF);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut delivered = 0u64;
+        let mut progress_at_tick = 0u64;
+        while remaining > 0 {
+            if sender.is_closed() {
+                return;
+            }
+            if self.closing() {
+                self.send_error(&sender, "shutting down").await;
+                return;
+            }
+            let take = CHUNK.min(remaining as usize);
+            let step = tokio::select! {
+                result = stream.read(&mut buffer[..take]) => Step::Read(result),
+                _ = sender.closed() => Step::Closed,
+                _ = tick.tick() => Step::Tick,
+            };
+            match step {
+                Step::Read(Ok(0)) => {
+                    self.send_error(&sender, "stream ended early").await;
+                    return;
+                }
+                Step::Read(Ok(count)) => {
+                    let bytes = axum::body::Bytes::copy_from_slice(&buffer[..count]);
+                    if !self.send_chunk(&sender, Ok(bytes)).await {
+                        return;
+                    }
+                    remaining -= count as u64;
+                    delivered += count as u64;
+                    stopped_since = None;
+                }
+                Step::Read(Err(error)) => {
+                    let _ = self.send_chunk(&sender, Err(error)).await;
+                    return;
+                }
+                Step::Closed => return,
+                Step::Tick => {
+                    if self.closing() {
+                        self.send_error(&sender, "shutting down").await;
+                        return;
+                    }
+                    if delivered > progress_at_tick {
+                        progress_at_tick = delivered;
+                        stopped_since = None;
+                    } else if self
+                        .stopped_or_gone(hash, &sender, &mut stopped_since)
+                        .await
+                    {
+                        return;
+                    }
+                }
+            }
         }
         self.mark_complete_if_backend_done(hash, &reference, &chosen)
             .await;

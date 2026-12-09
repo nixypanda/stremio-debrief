@@ -30,6 +30,12 @@ The memory win is modest; the main wins are a single shared download stack
 (qBittorrent already runs for the *arr stack), predictable memory, and a
 small static binary.
 
+**Update (native backend):** the native backend embeds the engine
+(librqbit) in-process instead of delegating to qBittorrent, and uses more
+memory than the estimate above: measured ~16 MiB RSS idle and ~75 MiB RSS
+500 ms into streaming a 16 MiB file at 1 MiB/s (in-process test measure
+including a seeder session; see [NATIVE.md](NATIVE.md)).
+
 ## Alternatives surveyed (Dec 2026)
 
 - **debridarr** (TS, qBittorrent/Transmission/Deluge-backed Stremio addon): closest
@@ -49,9 +55,9 @@ prefetch + reuse existing qBittorrent", hence this project.
 3. **One crate**, with a library target (`src/lib.rs`) and a thin binary
    (`src/main.rs`). No workspace, no sub-crates.
 4. **Pluggable download backend** behind a `DownloadBackend` trait, statically
-   dispatched through an `AnyBackend` enum chosen by config. MVP: qBittorrent
-   only. Later: native (`librqbit`), Transmission/Deluge, debrid services,
-   possibly an HTTP sidecar protocol.
+   dispatched through an `AnyBackend` enum chosen by config. Backends:
+   qBittorrent and native (`librqbit`, decision 19). Later: Transmission/Deluge,
+   debrid services, possibly an HTTP sidecar protocol.
 5. **Other pluggable-by-config areas** (not traits): stream sources (addon
    manifest URLs), metadata source (Cinemeta-compatible addon URL), prefetch
    and eviction *policies* (config values). Byte delivery is selected by the
@@ -107,6 +113,17 @@ prefetch + reuse existing qBittorrent", hence this project.
     is `info` when `RUST_LOG` is unset or empty. Errors and log lines never
     carry the backend URL (reqwest errors are stripped with `without_url`),
     and the addon token must not appear in logs at any enabled level.
+19. **Native backend via librqbit:** a second backend (`backend.kind =
+    "native"`, embedded in-process) next to qBittorrent, which stays supported.
+    Reason (NATIVE-PLAN §0): qBittorrent's priorities plus `sequentialDownload`
+    are best-effort, so cold starts, seeks and reads far into a file wait on
+    whichever peer holds the needed piece; librqbit's reader-driven
+    `FileStream` puts the next 32 MiB from the read position at the front of
+    the piece picker, and seeking moves that window. D7 (refusing a hash that
+    already exists outside our category) applies only to qBittorrent. Extra
+    dependencies: `librqbit` and `librqbit-core` 9.1.0 (the latter for `Id20`,
+    which `librqbit` does not re-export); `rust-tls` pulls `aws-lc-rs` for
+    SHA-1, not the `ring` crate.
 
 ## Former proposals (approved by the user)
 

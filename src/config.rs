@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -104,10 +105,14 @@ impl fmt::Debug for RawSource {
 #[serde(rename_all = "camelCase")]
 pub struct RawBackend {
     pub kind: String,
-    pub url: String,
+    pub url: Option<String>,
     pub username: Option<String>,
     pub password_file: Option<PathBuf>,
     pub category: Option<String>,
+    pub listen_port: Option<u16>,
+    pub dht: Option<bool>,
+    pub upnp: Option<bool>,
+    pub max_streams: Option<u32>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -116,10 +121,14 @@ impl fmt::Debug for RawBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RawBackend")
             .field("kind", &self.kind)
-            .field("url", &"..")
+            .field("url", &self.url.as_ref().map(|_| ".."))
             .field("username", &self.username.as_ref().map(|_| ".."))
             .field("password_file", &self.password_file.as_ref().map(|_| ".."))
             .field("category", &self.category)
+            .field("listen_port", &self.listen_port)
+            .field("dht", &self.dht)
+            .field("upnp", &self.upnp)
+            .field("max_streams", &self.max_streams)
             .finish_non_exhaustive()
     }
 }
@@ -324,6 +333,12 @@ pub enum BackendConfig {
         password_file: Option<PathBuf>,
         category: Option<String>,
     },
+    Native {
+        listen_port: u16,
+        dht: bool,
+        upnp: bool,
+        max_streams: NonZeroUsize,
+    },
 }
 
 impl fmt::Debug for BackendConfig {
@@ -340,6 +355,18 @@ impl fmt::Debug for BackendConfig {
                 .field("username", &username.as_ref().map(|_| ".."))
                 .field("password_file", &password_file.as_ref().map(|_| ".."))
                 .field("category", category)
+                .finish(),
+            Self::Native {
+                listen_port,
+                dht,
+                upnp,
+                max_streams,
+            } => f
+                .debug_struct("Native")
+                .field("listen_port", listen_port)
+                .field("dht", dht)
+                .field("upnp", upnp)
+                .field("max_streams", max_streams)
                 .finish(),
         }
     }
@@ -416,18 +443,73 @@ impl TryFrom<RawConfig> for Config {
             .iter()
             .filter_map(|raw| Tracker::parse(raw))
             .collect();
-        let backend = backend.ok_or(ConfigError::Missing("backend"))?;
-        for key in backend.extra.keys() {
+        let RawBackend {
+            kind,
+            url,
+            username,
+            password_file,
+            category,
+            listen_port,
+            dht,
+            upnp,
+            max_streams,
+            extra,
+        } = backend.ok_or(ConfigError::Missing("backend"))?;
+        for key in extra.keys() {
             tracing::warn!(key = %key, "ignoring backend configuration key");
         }
-        if backend.kind != "qbittorrent" {
-            return Err(ConfigError::Invalid("backend.kind".to_string()));
-        }
-        let backend_url = Url::parse(&backend.url)
-            .map_err(|_| ConfigError::Invalid("backend.url".to_string()))?;
-        if !matches!(backend_url.scheme(), "http" | "https") {
-            return Err(ConfigError::Invalid("backend.url".to_string()));
-        }
+        let warn_ignored = |ignored: &[(&str, bool)]| {
+            for (key, present) in ignored {
+                if *present {
+                    tracing::warn!(key = %key, "ignoring backend configuration key");
+                }
+            }
+        };
+        let backend = match kind.as_str() {
+            "qbittorrent" => {
+                warn_ignored(&[
+                    ("listenPort", listen_port.is_some()),
+                    ("dht", dht.is_some()),
+                    ("upnp", upnp.is_some()),
+                    ("maxStreams", max_streams.is_some()),
+                ]);
+                let url = url.ok_or_else(|| ConfigError::Invalid("backend.url".to_string()))?;
+                let backend_url = Url::parse(&url)
+                    .map_err(|_| ConfigError::Invalid("backend.url".to_string()))?;
+                if !matches!(backend_url.scheme(), "http" | "https") {
+                    return Err(ConfigError::Invalid("backend.url".to_string()));
+                }
+                BackendConfig::QBittorrent {
+                    url: backend_url,
+                    username: username.filter(|value| !value.is_empty()),
+                    password_file: password_file.filter(|path| !path.as_os_str().is_empty()),
+                    category: category.filter(|value| !value.is_empty()),
+                }
+            }
+            "native" => {
+                warn_ignored(&[
+                    ("url", url.is_some()),
+                    ("username", username.is_some()),
+                    ("passwordFile", password_file.is_some()),
+                    ("category", category.is_some()),
+                ]);
+                if listen_port == Some(0) {
+                    return Err(ConfigError::Invalid("backend.listenPort".to_string()));
+                }
+                let max_streams = match max_streams {
+                    None => NonZeroUsize::new(64).expect("64 is a valid stream count"),
+                    Some(value) => NonZeroUsize::new(value as usize)
+                        .ok_or_else(|| ConfigError::Invalid("backend.maxStreams".to_string()))?,
+                };
+                BackendConfig::Native {
+                    listen_port: listen_port.unwrap_or(4240),
+                    dht: dht.unwrap_or(true),
+                    upnp: upnp.unwrap_or(false),
+                    max_streams,
+                }
+            }
+            _ => return Err(ConfigError::Invalid("backend.kind".to_string())),
+        };
 
         Ok(Self {
             listen,
@@ -445,14 +527,7 @@ impl TryFrom<RawConfig> for Config {
             idle_release: millis(idle_release_ms, 60_000),
             maintenance_interval: millis(maintenance_interval_ms, 5_000),
             addon_refresh: millis(addon_refresh_ms, 60_000),
-            backend: BackendConfig::QBittorrent {
-                url: backend_url,
-                username: backend.username.filter(|value| !value.is_empty()),
-                password_file: backend
-                    .password_file
-                    .filter(|path| !path.as_os_str().is_empty()),
-                category: backend.category.filter(|value| !value.is_empty()),
-            },
+            backend,
         })
     }
 }
@@ -646,6 +721,7 @@ fn json_key(error: &serde_json::Error, text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::{Arc, Mutex};
 
     use serde_json::{Value, json};
 
@@ -691,6 +767,35 @@ mod tests {
 
     fn cfg(over: Value) -> Result<Config, ConfigError> {
         Config::try_from(raw(over))
+    }
+
+    fn cfg_backend(backend: Value) -> Result<Config, ConfigError> {
+        let mut value = base();
+        value["backend"] = backend;
+        let raw: RawConfig = serde_json::from_value(value).unwrap();
+        Config::try_from(raw)
+    }
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Capture;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
     }
 
     fn without(key: &str) -> RawConfig {
@@ -994,6 +1099,7 @@ mod tests {
                 assert_eq!(password_file.as_deref(), Some(Path::new("/run/secret")));
                 assert_eq!(category.as_deref(), Some("debrief"));
             }
+            BackendConfig::Native { .. } => panic!("expected qbittorrent backend"),
         }
 
         let bypass =
@@ -1008,13 +1114,14 @@ mod tests {
                 assert!(username.is_none());
                 assert!(password_file.is_none());
             }
+            BackendConfig::Native { .. } => panic!("expected qbittorrent backend"),
         }
 
         assert!(cfg(json!({ "backend": { "kind": "qbittorrent", "url": "http://127.0.0.1:8080", "passwordFile": "/nope/missing" } })).is_ok());
-        assert!(
-            cfg(json!({ "backend": { "kind": "transmission", "url": "http://127.0.0.1:8080" } }))
-                .is_err()
-        );
+        assert!(matches!(
+            cfg_backend(json!({ "kind": "transmission", "url": "http://127.0.0.1:8080" })),
+            Err(ConfigError::Invalid(key)) if key == "backend.kind"
+        ));
         assert!(cfg(json!({ "backend": { "kind": "qbittorrent", "url": "nope" } })).is_err());
         assert!(
             cfg(json!({ "backend": { "kind": "qbittorrent", "url": "ftp://127.0.0.1" } })).is_err()
@@ -1039,7 +1146,117 @@ mod tests {
                 assert!(password_file.is_none());
                 assert!(category.is_none());
             }
+            BackendConfig::Native { .. } => panic!("expected qbittorrent backend"),
         }
+
+        let native = cfg_backend(json!({ "kind": "native" })).unwrap();
+        match native.backend() {
+            BackendConfig::Native {
+                listen_port,
+                dht,
+                upnp,
+                max_streams,
+            } => {
+                assert_eq!(*listen_port, 4240);
+                assert!(*dht);
+                assert!(!*upnp);
+                assert_eq!(max_streams.get(), 64);
+            }
+            BackendConfig::QBittorrent { .. } => panic!("expected native backend"),
+        }
+
+        let explicit = cfg_backend(json!({
+            "kind": "native",
+            "listenPort": 6881,
+            "dht": false,
+            "upnp": true,
+            "maxStreams": 7
+        }))
+        .unwrap();
+        match explicit.backend() {
+            BackendConfig::Native {
+                listen_port,
+                dht,
+                upnp,
+                max_streams,
+            } => {
+                assert_eq!(*listen_port, 6881);
+                assert!(!*dht);
+                assert!(*upnp);
+                assert_eq!(max_streams.get(), 7);
+            }
+            BackendConfig::QBittorrent { .. } => panic!("expected native backend"),
+        }
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let (native_ignores_qbit_keys, qbit_ignores_native_keys) = {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(Capture(buffer.clone()))
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                (
+                    cfg_backend(json!({
+                        "kind": "native",
+                        "url": "http://127.0.0.1:8080",
+                        "username": "admin",
+                        "passwordFile": "/run/secret",
+                        "category": "debrief",
+                        "listenPort": 9999
+                    }))
+                    .unwrap(),
+                    cfg_backend(json!({
+                        "kind": "qbittorrent",
+                        "url": "http://127.0.0.1:8080",
+                        "listenPort": 9999,
+                        "dht": false,
+                        "upnp": true,
+                        "maxStreams": 3
+                    }))
+                    .unwrap(),
+                )
+            })
+        };
+        match native_ignores_qbit_keys.backend() {
+            BackendConfig::Native { listen_port, .. } => assert_eq!(*listen_port, 9999),
+            BackendConfig::QBittorrent { .. } => panic!("expected native backend"),
+        }
+        match qbit_ignores_native_keys.backend() {
+            BackendConfig::QBittorrent { url, .. } => {
+                assert_eq!(url.as_str(), "http://127.0.0.1:8080/")
+            }
+            BackendConfig::Native { .. } => panic!("expected qbittorrent backend"),
+        }
+        let log = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        for key in [
+            "url",
+            "username",
+            "passwordFile",
+            "category",
+            "listenPort",
+            "dht",
+            "upnp",
+            "maxStreams",
+        ] {
+            assert!(log.contains(key), "no warning mentions {key}: {log}");
+        }
+        assert!(
+            !log.contains("/run/secret"),
+            "ignored key value leaked: {log}"
+        );
+
+        assert!(matches!(
+            cfg_backend(json!({ "kind": "qbittorrent" })),
+            Err(ConfigError::Invalid(key)) if key == "backend.url"
+        ));
+        assert!(matches!(
+            cfg_backend(json!({ "kind": "native", "maxStreams": 0 })),
+            Err(ConfigError::Invalid(key)) if key == "backend.maxStreams"
+        ));
+        assert!(matches!(
+            cfg_backend(json!({ "kind": "native", "listenPort": 0 })),
+            Err(ConfigError::Invalid(key)) if key == "backend.listenPort"
+        ));
         assert!(matches!(
             Config::try_from(without("backend")),
             Err(ConfigError::Missing("backend"))

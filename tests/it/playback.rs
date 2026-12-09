@@ -1,5 +1,7 @@
 use std::path::Path;
+use std::time::Duration;
 
+use axum::http::Method;
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use sha2::{Digest, Sha256};
 use stremio_debrief::backend::BackendError;
@@ -9,7 +11,7 @@ use stremio_debrief::core::cache::{
 };
 
 use stremio_debrief::core::torrent::{ByteLen, FileChoice, FileIdx, InfoHash, MediaType, RelPath};
-use stremio_debrief::service::DownloadStatus;
+use stremio_debrief::service::{DownloadStatus, PlayBody};
 
 use super::support::fake_backend::FakeMethod;
 use super::support::server::{
@@ -544,6 +546,263 @@ async fn p12_largest_video_and_explicit_idx() {
             .to_str()
             .unwrap()
             .ends_with("a.mkv")
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn s_stream_range_bytes_exact() {
+    let server = TestServer::start(TestConfig::default()).await;
+    let data = content(71, 3 * 256 * 1024 + 4096);
+    let built = TorrentBuilder::new("stream")
+        .piece_len(32 * 1024)
+        .file("stream/video.mp4", data.clone())
+        .build();
+    let hash = seed_built(&server, &built);
+    server.place_torrent(&built).await;
+    server.fake().set_streaming(true);
+    let descriptor = descriptor(
+        hash,
+        FileChoice::Exact(FileIdx::new(0)),
+        "movie",
+        "tt0100030",
+    );
+    let url = server.play_url(&descriptor, None);
+    let client = server.client();
+
+    let mut response = client
+        .get(url.as_str())
+        .header(RANGE, "bytes=0-65535")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    let mut received = Vec::new();
+    while received.len() < 65536 {
+        server.fake().arrive_pieces(hash, 1);
+        let chunk = tokio::time::timeout(Duration::from_secs(5), response.chunk())
+            .await
+            .expect("a chunk per piece")
+            .expect("the body")
+            .expect("no error");
+        received.extend_from_slice(&chunk);
+    }
+    assert_eq!(received, data[..65536]);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), response.chunk())
+            .await
+            .expect("the body ends")
+            .expect("no error")
+            .is_none(),
+        "no bytes past end"
+    );
+
+    let debrief = server.debrief();
+    let direct = debrief
+        .open(descriptor, Some("bytes=1000-1999"), Method::GET)
+        .await
+        .unwrap();
+    let PlayBody::Stream(direct_stream) = direct.body else {
+        panic!("a GET streams");
+    };
+    let collected = tokio::time::timeout(
+        Duration::from_secs(5),
+        axum::body::to_bytes(axum::body::Body::new(direct_stream), usize::MAX),
+    )
+    .await
+    .expect("the direct read finishes")
+    .expect("the body");
+    assert_eq!(collected.as_ref(), &data[1000..2000]);
+
+    let middle = client
+        .get(url.as_str())
+        .header(RANGE, "bytes=12345-274496")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(middle.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    server.fake().release_to(hash, FileIdx::new(0), 274_497);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        body_exact(middle, &data[12345..274497]),
+    )
+    .await
+    .expect("the middle range finishes");
+
+    let last_start = data.len() - 1;
+    let last = client
+        .get(url.as_str())
+        .header(RANGE, format!("bytes={last_start}-{last_start}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(last.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    server.fake().arrive_all(hash);
+    body_exact(last, &data[last_start..]).await;
+
+    assert!(server.fake().call_count(FakeMethod::OpenStream) >= 3);
+    assert!(server.fake().stream_parked() > 0);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn s_stream_client_disconnect_releases_reader() {
+    let server = TestServer::start(TestConfig::default()).await;
+    let data = content(72, 64 * 1024);
+    let built = TorrentBuilder::new("stream")
+        .piece_len(16 * 1024)
+        .file("stream/video.mp4", data)
+        .build();
+    let hash = seed_built(&server, &built);
+    server.place_torrent(&built).await;
+    server.fake().set_streaming(true);
+    let descriptor = descriptor(
+        hash,
+        FileChoice::Exact(FileIdx::new(0)),
+        "movie",
+        "tt0100031",
+    );
+    let url = server.play_url(&descriptor, None);
+
+    let response = server.client().get(url.as_str()).send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    eventually(
+        "the stream reader",
+        || async { server.fake().call_count(FakeMethod::OpenStream) },
+        |count| *count >= 1,
+    )
+    .await;
+    eventually(
+        "the parked stream read",
+        || async { server.fake().stream_parked() },
+        |count| *count >= 1,
+    )
+    .await;
+    drop(response);
+
+    let pause = format!("torrents/{hash}/pause");
+    let paused = tokio::time::timeout(
+        Duration::from_secs(5),
+        eventually(
+            "the disconnect to release the reader",
+            || async { server.post(&pause).await },
+            |reply| reply.status() == reqwest::StatusCode::SEE_OTHER,
+        ),
+    )
+    .await
+    .expect("pause must not stay busy after the client disconnects");
+    assert_eq!(paused.status(), reqwest::StatusCode::SEE_OTHER);
+    assert!(server.fake().stopped(hash));
+    assert!(server.fake().call_count(FakeMethod::OpenStream) >= 1);
+    eventually(
+        "the stream reader to be dropped",
+        || async { server.fake().live_streams() },
+        |count| *count == 0,
+    )
+    .await;
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn s_stream_torrent_removed_mid_read() {
+    let server = TestServer::start(TestConfig::default()).await;
+    let data = content(73, 64 * 1024);
+    let built = TorrentBuilder::new("stream")
+        .piece_len(16 * 1024)
+        .file("stream/video.mp4", data)
+        .build();
+    let hash = seed_built(&server, &built);
+    server.place_torrent(&built).await;
+    server.fake().set_streaming(true);
+    let descriptor = descriptor(
+        hash,
+        FileChoice::Exact(FileIdx::new(0)),
+        "movie",
+        "tt0100032",
+    );
+
+    let debrief = server.debrief();
+    let response = debrief.open(descriptor, None, Method::GET).await.unwrap();
+    let PlayBody::Stream(stream) = response.body else {
+        panic!("a GET streams");
+    };
+    eventually(
+        "the stream reader",
+        || async { server.fake().call_count(FakeMethod::OpenStream) },
+        |count| *count >= 1,
+    )
+    .await;
+    eventually(
+        "the parked stream read",
+        || async { server.fake().stream_parked() },
+        |count| *count >= 1,
+    )
+    .await;
+    server.fake().drop_torrent(hash);
+
+    let collected = tokio::time::timeout(
+        Duration::from_secs(5),
+        axum::body::to_bytes(axum::body::Body::new(stream), usize::MAX),
+    )
+    .await
+    .expect("the watchdog ends a pending read");
+    let error = collected.expect_err("a removed torrent must not deliver bytes");
+    assert!(error.to_string().contains("torrent stopped"), "{error}");
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn s_stream_shutdown_ends_pending_read() {
+    let server = TestServer::start(TestConfig::default()).await;
+    let data = content(74, 64 * 1024);
+    let built = TorrentBuilder::new("stream")
+        .piece_len(16 * 1024)
+        .file("stream/video.mp4", data)
+        .build();
+    let hash = seed_built(&server, &built);
+    server.place_torrent(&built).await;
+    server.fake().set_streaming(true);
+    let descriptor = descriptor(
+        hash,
+        FileChoice::Exact(FileIdx::new(0)),
+        "movie",
+        "tt0100033",
+    );
+    let url = server.play_url(&descriptor, None);
+
+    let response = server.client().get(url.as_str()).send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    eventually(
+        "the stream reader",
+        || async { server.fake().call_count(FakeMethod::OpenStream) },
+        |count| *count >= 1,
+    )
+    .await;
+    eventually(
+        "the parked stream read",
+        || async { server.fake().stream_parked() },
+        |count| *count >= 1,
+    )
+    .await;
+
+    let reader = tokio::spawn(async move { response.bytes().await });
+    let debrief = server.debrief();
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(3), debrief.shutdown())
+        .await
+        .expect("shutdown must not wait for the drain grace");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let collected = tokio::time::timeout(Duration::from_secs(5), reader)
+        .await
+        .expect("the reader finishes")
+        .unwrap();
+    assert!(
+        collected.is_err(),
+        "a pending read cut by shutdown must end with an error"
     );
 
     server.shutdown().await;

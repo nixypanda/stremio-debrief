@@ -225,6 +225,10 @@ impl TestServer {
         &self.handle
     }
 
+    pub fn debrief(&self) -> Arc<Debrief<FakeBackend>> {
+        self.debrief.clone()
+    }
+
     pub fn addon(&self) -> &MockAddon {
         &self.addon
     }

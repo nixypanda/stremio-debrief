@@ -31,18 +31,19 @@ codes and messages.
 
 | ID | Node | stremio-debrief |
 |---|---|---|
-| D1 | Embedded WebTorrent engine | Pluggable backend; qBittorrent in the MVP |
+| D1 | Embedded WebTorrent engine | Pluggable backend; qBittorrent or the embedded native backend (librqbit) |
 | D2 | Debrid Torrentio URLs yield nothing (url-only streams are dropped) | Debrid keys are removed from Torrentio URLs during config parsing, with a warning, so torrent streams come back |
 | D3 | `downloads.json` and `playback.json` state files | SQLite. **Optional** one-time import of `downloads.json` and `playback.json` (Phase 9) |
 | D4 | Dashboard and guide | Copied (CONTEXT P1), minus the macOS and wizard text. Not compared in parity tests |
-| D5 | `peers`, `speed`, the `metadata`/`verifying` statuses come from WebTorrent | They come from qBittorrent; checking states map to `verifying` |
+| D5 | `peers`, `speed`, the `metadata`/`verifying` statuses come from WebTorrent | They come from the configured backend: qBittorrent (checking states map to `verifying`), or, with the native backend, librqbit (with the native backend a librqbit Error state counts as stopped so a pending read ends) |
 | D6 | The macOS `caffeinate` sleep prevention | Removed |
-| D7 | Own torrent engine; no external store to collide with | If the info hash already exists in qBittorrent **outside** the `stremio-debrief` category (e.g. added by the *arr stack), stremio-debrief refuses with 502 and a clear error and never starts, stops, modifies or deletes that torrent. Prefetch moves on to the next candidate |
+| D7 | Own torrent engine; no external store to collide with | Applies only to qBittorrent. If the info hash already exists in qBittorrent **outside** the `stremio-debrief` category (e.g. added by the *arr stack), stremio-debrief refuses with 502 and a clear error and never starts, stops, modifies or deletes that torrent. Prefetch moves on to the next candidate |
 | D8 | `Content-Type: application/octet-stream` for mkv, m4v, avi and m2ts | The proper video type from the §3.4 table |
 | D9 | Config values are taken as JS coerces them: any token string, `maxCacheBytes: 0` allowed, an unparseable `metadataSource` silently dropped, numbers may be fractional | Strict parsing: an invalid `metadataSource` is an error, the token must be 24–128 URL-safe characters, `maxCacheBytes` must be non-zero, and numeric fields must be JSON integers |
 | D10 | A torrent engine error marks every entry of that torrent as `error` | A backend error during playback or maintenance is reported on the request or logged, and the entry keeps its state, because a qBittorrent outage is usually temporary |
 | D11 | Play-link payloads are decoded by `Buffer.from(payload, 'base64url')`, which silently ignores stray characters | Play-link payloads must be valid base64: padding and either alphabet are accepted, stray characters are rejected |
 | D12 | A direct play that arrives while an eviction is removing the torrent from the engine aborts the eviction | The play waits for the eviction to finish and then takes the backend path (S-PLAY-1: wait, then re-check). The window is only the backend removal call |
+| D13 | Web seeds (`ws=` / `url-list`) are supported | The native backend ignores web seeds; librqbit doesn't support BEP 19. Ignored web seeds are logged once per add at `debug` (not covered by a test: the behaviour is the absence of web-seed support) |
 
 ### 1.3 Dropped (not implemented; parity tests skip them)
 
@@ -282,6 +283,8 @@ to Playback (clears the prefetch flag); persist; if meaningful, wake prefetch.
    torrent from pause and eviction until the response ends. **The download
    continues after the client disconnects.**
 
+**S-STREAM:** With a streaming backend, a read at offset X is served as soon as the pieces covering X arrive; it doesn't wait for earlier pieces.
+
 ### 3.6 `S-CTRL`: pause, resume, evict (whole torrent)
 
 All three run under the mutation lock. Unknown hash (no entries) → 404.
@@ -479,8 +482,10 @@ playback, after a resume, and when `retryAt` is reached.
 prefetchEpisodes (0–3, default 1), metadataSource, sources[{name?, manifestUrl,
 manifest?}], defaultTrackers, metadataTimeoutMs (90000), idleReleaseMs
 (60000), maintenanceIntervalMs (5000), addonRefreshMs (60000)`. New: `backend:
-{ kind: "qbittorrent", url, username, passwordFile, category }`. Ignored with a
-warning: `autoDiscoverAddons, preventSleep, language, stremioProfileDir`. The
+{ kind: "qbittorrent", url, username, passwordFile, category }` or
+`{ kind: "native", listenPort (4240), dht (true), upnp (false), maxStreams
+(64) }`. Keys for the other backend kind are ignored with a warning, as are
+`autoDiscoverAddons, preventSleep, language, stremioProfileDir`. The
 environment variable `STREMIO_LOCAL_DEBRID_CONFIG` is accepted as an alias of
 `STREMIO_DEBRIEF_CONFIG`.
 
@@ -659,6 +664,16 @@ an L4 differential version.
 | P-24 | Candidate preference: the same season-pack hash, then the same source | S-PREFETCH 5 | L2 |
 | P-25 | Torrentio URL with `realdebrid=…\|sort=qualitysize` → the request goes to the stripped path; a warning is logged | D2 | L2 only |
 | P-26 | `downloads.json` shape and status precedence | S-DOWNLOADS | ✓ |
+| P-27 | `s_stream_range_bytes_exact` | S-STREAM | L2 only |
+| P-28 | `s_stream_client_disconnect_releases_reader` | S-STREAM | L2 only |
+| P-29 | `s_stream_torrent_removed_mid_read` | S-STREAM | L2 only |
+| P-30 | `s_stream_shutdown_ends_pending_read` | S-STREAM | L2 only |
+| P-31 | `l3_native_round_trip` | — | L3 only |
+| P-32 | `l3_native_magnet_metadata` | — | L3 only |
+| P-33 | `s_stream_native_seek_first_byte` | S-STREAM | L3 only |
+| P-34 | `l3_native_restart_resumes` | — | L3 only |
+| P-35 | `l3_native_play_through_service` | — | L3 only |
+| P-36 | `l3_native_select_widen_narrow` | — | L3 only |
 
 ### 7.6 Manual smoke test (optional, CC content only)
 

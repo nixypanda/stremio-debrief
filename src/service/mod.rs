@@ -585,6 +585,10 @@ impl<B: DownloadBackend> Debrief<B> {
         &self.inner.config
     }
 
+    pub fn backend(&self) -> &B {
+        &self.inner.backend
+    }
+
     pub fn play_key(&self) -> &PlayKey {
         self.inner.config.play_key()
     }

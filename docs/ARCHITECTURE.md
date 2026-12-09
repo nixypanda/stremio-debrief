@@ -2,8 +2,9 @@
 
 This document describes how `stremio-debrief` is structured. Read
 [CONTEXT.md](CONTEXT.md) first for what is already decided. The behaviour the
-code must match is specified in [PARITY.md](PARITY.md), and the qBittorrent
-backend contract in [QBITTORRENT.md](QBITTORRENT.md).
+code must match is specified in [PARITY.md](PARITY.md), the qBittorrent
+backend contract in [QBITTORRENT.md](QBITTORRENT.md), and the native
+backend contract in [NATIVE.md](NATIVE.md).
 
 ## 1. Principles (mandatory, in priority order)
 
@@ -88,7 +89,8 @@ stremio-debrief/
 │  ├─ config.rs          # RawConfig (serde) → Config
 │  ├─ backend/
 │  │  ├─ mod.rs          # DownloadBackend trait + shared types + AnyBackend
-│  │  └─ qbittorrent.rs  # QbitBackend
+│  │  ├─ qbittorrent.rs  # QbitBackend
+│  │  └─ native.rs       # NativeBackend (librqbit)
 │  ├─ addons.rs          # HTTP: manifests, /stream, /meta, .torrent download; DTO → core parse
 │  ├─ store.rs           # SQLite: TorrentEntry & PlaybackCursor persistence
 │  ├─ service/
@@ -113,6 +115,8 @@ Size: about 10.6k lines of Rust excluding tests.
 | `axum` | HTTP server | shell only |
 | `http-body` 1 | `PlayStream` implements `Body` for the streaming response | shell only; already in axum's graph (CONTEXT decision 17) |
 | `reqwest` (rustls, json, multipart, cookies, stream, gzip) | addons and qBittorrent | shell only |
+| `librqbit` 9.1.0 (`rust-tls`) | native backend (`backend/native.rs`) | shell only; SHA-1 via `aws-lc-rs`, not the `ring` crate |
+| `librqbit-core` 9.1.0 | `Id20` for `TorrentIdOrHash::Hash` | not re-exported by `librqbit`; the trait exposes `tokio::io::AsyncRead` via `BackendStream` (§5.2) |
 | `sqlx` 0.9.x (`runtime-tokio`, `sqlite-unbundled`, `migrate`, `macros`) | SQLite executor and migrations | `default-features = false` |
 | `sea-query` 1.x (`backend-sqlite`, `derive`, `thread-safe`) | query building | `default-features = false` |
 | `sea-query-sqlx` 0.9.x (`sqlx-sqlite`, `runtime-tokio`) | bridge | **not** `sea-query-binder` |
@@ -673,6 +677,7 @@ pub enum Metadata { Pending, Ready(TorrentLayout) }
 pub struct BackendFileStatus { pub key: FileKey, pub done: bool, pub selected: bool, pub downloaded: u64 }
 pub enum TorrentPhase { Metadata, Verifying, Ready }
 pub struct BackendTorrentStatus { pub hash: InfoHash, pub peers: u32, pub speed: u64, pub stopped: bool, pub phase: TorrentPhase, pub files: Vec<BackendFileStatus> }
+pub type BackendStream = Pin<Box<dyn tokio::io::AsyncRead + Send>>;
 
 pub trait DownloadBackend: Send + Sync + 'static {
     fn capabilities(&self) -> Capabilities;
@@ -683,13 +688,15 @@ pub trait DownloadBackend: Send + Sync + 'static {
     fn deselect(&self, r: &BackendRef, files: &[FileIdx]) -> impl Future<Output = Result<(), BackendError>> + Send; // never a file with a live reader
     fn availability(&self, r: &BackendRef, f: &ChosenFile) -> impl Future<Output = Result<Availability, BackendError>> + Send;
     fn locate(&self, r: &BackendRef, f: &ChosenFile) -> impl Future<Output = Result<Locator, BackendError>> + Send;
+    fn open_stream(&self, r: &BackendRef, f: &ChosenFile, start: u64) -> impl Future<Output = Result<Option<BackendStream>, BackendError>> + Send; // None = backend doesn't stream; use the piece-map loop
     fn status(&self) -> impl Future<Output = Result<Vec<BackendTorrentStatus>, BackendError>> + Send; // only torrents we own
     fn stop(&self, r: &BackendRef) -> impl Future<Output = Result<(), BackendError>> + Send;
     fn remove(&self, r: &BackendRef, delete_data: bool) -> impl Future<Output = Result<(), BackendError>> + Send;
 }
 pub enum TorrentSource { Magnet, File(Vec<u8>) }  // a downloaded .torrent is uploaded as-is
-pub enum AnyBackend { QBittorrent(QbitBackend) /* , Native(..) later */ }
+pub enum AnyBackend { QBittorrent(QbitBackend), Native(NativeBackend) }
 impl DownloadBackend for AnyBackend { /* every method delegates to the inner backend */ }
+impl AnyBackend { pub async fn shutdown(&self); } // no-op for qBittorrent; `session.stop()` for native
 impl QbitBackend { pub fn new(url: Url, username: Option<String>, password: String, category: Option<String>, cache_dir: PathBuf) -> Self; }
 ```
 
@@ -701,6 +708,13 @@ directory (`savepath`, `locate` and `remove(true)` all use it).
 `BackendTorrentStatus::phase` is the qBittorrent state mapped to `Metadata`,
 `Verifying` or `Ready`; `deselect` lowers a file's priority and is never called
 for a file with a live reader.
+
+`open_stream` returns `Ok(None)` when a backend doesn't stream (qBittorrent and
+the default `FakeBackend`), so the service falls back to the piece-map loop;
+that is the single source of truth, so `Capabilities` gains no streaming flag.
+`Ok(Some(s))` is positioned at `start` and waits inside the backend for missing
+data (S-STREAM). `AnyBackend::shutdown` is a no-op for qBittorrent and stops
+the librqbit session for native.
 
 Tests use `FakeBackend` (in `tests/it/support`). It implements the trait
 over an in-memory torrent table and real files in a temp directory, and it can
@@ -776,6 +790,18 @@ torrent row and all its file rows inside one `BEGIN IMMEDIATE` transaction) and
   backend. `maintain` reconciles drift on the next tick (every 5 s).
 - Background tasks: maintenance tick (5 s) and the prefetch driver (woken by
   file completion, playback changes and `RetryAt`).
+- **Stream producer:** `spawn_backend_producer` calls
+  `backend.open_stream(..)` first. `None` → the existing piece-map
+  `backend_producer` loop. `Some(stream)` → `stream_producer` reads
+  `CHUNK`-sized buffers until `end` (exactly `end - start + 1` bytes), with the
+  same `send_chunk`, `closing()`/`sender.closed()` exits and final
+  `mark_complete_if_backend_done`. Watchdog: the read runs in
+  `tokio::select!` against `sender.closed()` and a `MAX_BACKOFF` ticker; on
+  each tick with no progress since the last one, it runs the same status check
+  as the piece loop — hash gone → `clear_ready` + "torrent stopped"; stopped
+  for `STOPPED_GRACE` → the same — extracted into one helper used by both
+  producers. A read error → `send_chunk(Err(..))`; EOF before `end` → "stream
+  ended early". The direct-file path is untouched.
 - Startup: load the store, apply `on_startup`, start the tasks.
   `Debrief::start` uses the production `Statvfs` free-space probe;
   `Debrief::start_with_disk(..., disk: Arc<dyn FreeSpace>)` injects another one

@@ -2,13 +2,14 @@
 
 A Stremio addon that turns your home server into a personal debrid service.
 It lists torrent streams from the addons you already use as **Stremio Debrief**
-sources, hands the downloading to a backend you already run (qBittorrent in
-the MVP), and streams the file to your TV over HTTP while it downloads. The
-cache is size-bounded and the next episode can be prefetched.
+sources, hands the downloading to the torrent backend (the embedded native
+engine by default, or qBittorrent), and streams the file to your TV over HTTP
+while it downloads. The cache is size-bounded and the next episode can be
+prefetched.
 
 It is a Rust rewrite of `stremio-local-debrid`: the same addon URL shape,
-routes, dashboard and cache layout, with qBittorrent doing the torrent work
-instead of an embedded Node engine.
+routes, dashboard and cache layout, with the torrent engine pluggable:
+librqbit embedded by default, or an external qBittorrent.
 
 ## What it does
 
@@ -16,9 +17,8 @@ instead of an embedded Node engine.
   `/<token>/stream/<type>/<id>.json`.
 - Converts torrent streams (`infoHash`, magnet, `.torrent` URL, hex/base32
   hashes, trackers, web seeds) into cache sources.
-- Adds torrents to qBittorrent under its own category, selects only the
-  requested file (also inside season packs), and serves it with HTTP range
-  requests.
+- Adds torrents to the torrent backend, selects only the requested file (also
+  inside season packs), and serves it with HTTP range requests.
 - Keeps a cache bounded by `maxCacheBytes` and reserved free space
   `minFreeBytes`; completed least-recently-used torrents are evicted first,
   active readers and unfinished downloads are protected.
@@ -36,7 +36,7 @@ user-visible differences are:
 | Area | `stremio-local-debrid` | `stremio-debrief` |
 | --- | --- | --- |
 | Runtime | Node.js 24 | A single Rust binary |
-| Download engine | Embedded WebTorrent | qBittorrent (pluggable backend; qBittorrent is the only one in the MVP) |
+| Download engine | Embedded WebTorrent | Embedded librqbit (native) or qBittorrent (pluggable backend) |
 | State | `downloads.json` and `playback.json` | SQLite (`stateDir/state.db`); the Node state and cache are **not** imported |
 | Addon discovery | Optional macOS Stremio account discovery | Manual `sources` only; `autoDiscoverAddons`, `preventSleep`, `language` and `stremioProfileDir` are accepted but ignored with a warning |
 | Installer | Setup wizard and service installers | Headless configuration: a NixOS module, or a JSON file |
@@ -50,6 +50,56 @@ user-visible differences are:
 The addon URL format, the HTTP routes, the dashboard and guide, and the
 `<cacheDir>/<infohash>/<torrent path>` cache layout follow the Node app. The
 configuration format is a superset: it adds `backend` and keeps the old keys.
+
+## Backends
+
+`backend.kind` picks the torrent engine. Native is the default only in the
+NixOS module; with a JSON config file there is no default and `backend.kind`
+must be set explicitly.
+
+### Native (default, recommended)
+
+`native` embeds librqbit in stremio-debrief: no separate torrent client to
+install, configure or share a cache group with. The piece picker is driven by
+the reader, so the start of a file, seeks and reads far into a file (MKV cues,
+an MP4 `moov` atom at the end) are served as soon as the pieces around the read
+position arrive, instead of waiting for a sequential download to reach them.
+
+The native session listens for peers on `listenPort` (default `4240`): open
+TCP, and UDP as well when `dht` is on (the DHT uses the same port number).
+`upnp` (default `false`) asks the router to forward that port instead.
+`maxStreams` (default `64`) is the streaming capacity: the engine reserves
+`maxStreams + 8` worker permits shared with piece writes, adds and hash
+checks, so keep it above the number of simultaneous players you expect.
+
+The `backend` object (the values shown are the defaults):
+
+```json
+{
+  "kind": "native",
+  "listenPort": 4240,
+  "dht": true,
+  "upnp": false,
+  "maxStreams": 64
+}
+```
+
+Known limits: web seeds (BEP 19) are not supported; memory use is higher than
+a thin qBittorrent client — about 16 MiB RSS idle, and ~75 MiB RSS 500 ms
+into streaming a 16 MiB file at 1 MiB/s, measured in-process with a test
+seeder session included (an upper bound, not backend-only; not measured
+with 64 open streams); a partial download may restart from zero progress
+after a restart; and changing `cacheDir` while keeping `stateDir` is
+refused at startup — move `<stateDir>/rqbit` away (torrents will be
+re-added) or restore the old `cacheDir`.
+
+### qBittorrent (alternative)
+
+`qbittorrent` uses an external qBittorrent 5.x instance; see
+[qBittorrent backend](#qbittorrent-backend-alternative). Its Web API only
+offers file priorities and sequential download, so cold starts and seeks or
+far reads are slower and best-effort: a read far into the file waits for the
+sequential cursor to reach it.
 
 ## Install on NixOS
 
@@ -70,7 +120,7 @@ wherever you host this flake.
             enable = true;
             settings.baseUrl = "http://192.168.1.50:7810";
             settings.host = "0.0.0.0";
-            qbittorrent.url = "http://127.0.0.1:8080";
+            openFirewall = true;
           };
         }
       ];
@@ -78,6 +128,9 @@ wherever you host this flake.
   };
 }
 ```
+
+This uses the native backend; set `backend = "qbittorrent";` and the
+`qbittorrent.*` options to use qBittorrent instead.
 
 The service starts on boot. On first start it generates a token, writes
 `stateDir/config.json`, `stateDir/addon-url.txt` and `stateDir/status-url.txt`
@@ -124,10 +177,11 @@ nix build .#stremio-debrief
   ],
   "metadataSource": "https://metadata.example/manifest.json",
   "backend": {
-    "kind": "qbittorrent",
-    "url": "http://127.0.0.1:8080",
-    "username": "admin",
-    "passwordFile": "/run/secrets/qbittorrent-password"
+    "kind": "native",
+    "listenPort": 4240,
+    "dht": true,
+    "upnp": false,
+    "maxStreams": 64
   }
 }
 ```
@@ -141,17 +195,24 @@ nix build .#stremio-debrief
 | `enable` | bool | `false` | Enable the service. |
 | `package` | package | the flake's package | Package to run. |
 | `user` | str | `"stremio"` | Service user and owner of `stateDir`. |
-| `group` | str | `"stremio"` | Service group and owner of `cacheDir`; qBittorrent must be in it. |
+| `group` | str | `"stremio"` | Service group and owner of `cacheDir`; qBittorrent must be in it when that backend is used. |
 | `stateDir` | str | `"/var/lib/stremio-debrief"` | Token, generated config, SQLite state and torrent metadata. Mode `0700`. |
-| `cacheDir` | str | `"/var/cache/stremio-debrief"` | Downloaded media, shared with qBittorrent. Mode `2770 user:group`. |
+| `cacheDir` | str | `"/var/cache/stremio-debrief"` | Downloaded media, shared with qBittorrent when that backend is used. Mode `2770 user:group`. |
 | `tokenFile` | null or str | `null` | Existing token secret; null generates and preserves `stateDir/token`. |
-| `configFile` | null or str | `null` | Complete private config; overrides `settings`, `tokenFile` and `qbittorrent.*`. |
+| `configFile` | null or str | `null` | Complete private config; overrides `settings`, `tokenFile` and the backend options. |
 | `settings` | JSON attrs | `{}` | Public configuration merged into the generated config. |
-| `openFirewall` | bool | `false` | Open `settings.port`; requires `configFile = null`. |
+| `openFirewall` | bool | `false` | Open `settings.port` and, for the native backend, `native.listenPort` (TCP, plus UDP with DHT); requires `configFile = null`. |
+| `backend` | `"native"` or `"qbittorrent"` | `"native"` | Torrent engine. |
+| `native.listenPort` | port | `4240` | BitTorrent listen port: TCP, and UDP with DHT. |
+| `native.dht` | bool | `true` | Enable the DHT. |
+| `native.upnp` | bool | `false` | UPnP port forwarding. |
+| `native.maxStreams` | int ≥ 1 | `64` | Streaming capacity; the engine reserves `maxStreams + 8` worker permits shared with piece writes, adds and hash checks, so keep it above the number of simultaneous players you expect. |
 | `qbittorrent.url` | str | `"http://127.0.0.1:8080"` | qBittorrent WebUI URL. |
 | `qbittorrent.username` | null or str | `null` | WebUI user; null skips login (localhost bypass). |
 | `qbittorrent.passwordFile` | null or str | `null` | WebUI password secret, passed as a systemd credential. |
 | `qbittorrent.category` | null or str | `null` | Ownership category; null uses `stremio-debrief`. |
+
+The `qbittorrent.*` options are only used when `backend = "qbittorrent"`.
 
 The module also sets these `settings` defaults (all overridable):
 `host = "127.0.0.1"`, `port = 7810`, `maxCacheBytes = 100 GiB`,
@@ -195,18 +256,20 @@ Without `configFile`, the service's `ExecStartPre` script:
    from `tokenFile` (via the `token` credential);
 3. validates the token (24-128 URL-safe characters);
 4. merges `settings` with `stateDir`, `cacheDir`, the token, the normalized
-   `baseUrl` and the qBittorrent `backend` into `stateDir/config.json`;
+   `baseUrl` and the selected backend (`native.*` or the qBittorrent settings)
+   into `stateDir/config.json`;
 5. writes `stateDir/addon-url.txt` and `stateDir/status-url.txt`.
 
 With `configFile`, no file is generated: that file is the complete
-configuration, the module's `settings`/`tokenFile`/`qbittorrent.*` options do
+configuration, the module's `settings`/`tokenFile`/backend options do
 not apply, and you must configure the firewall and any extra directories
 yourself. `stateDir` and `cacheDir` are still created and writable by the
 service.
 
-## qBittorrent requirements
+## qBittorrent backend (alternative)
 
-stremio-debrief does not manage qBittorrent. It expects:
+Only used with `backend = "qbittorrent"`. stremio-debrief does not manage
+qBittorrent. It expects:
 
 - **qBittorrent 5.x.** That is the target and the version the backend was verified against; 4.x is best-effort.
 - **A shared group.** Both services must be able to write `cacheDir`. Set
@@ -243,16 +306,24 @@ the same, so keep `baseUrl` and `port` identical to the old configuration.
    (adjust the path to your old `stateDir`). The token must be 24-128 URL-safe
    characters; the old generated 48-hex token is.
 3. Keep `settings.baseUrl`, `settings.port`, `settings.host` and
-   `settings.sources` as before, and point `qbittorrent.url` at the qBittorrent
-   instance you already run.
+   `settings.sources` as before. With `backend = "qbittorrent"`, point
+   `qbittorrent.url` at the qBittorrent instance you already run.
 4. Alternatively, reuse the old private `config.json` as `configFile` after
    adding a `backend` object (the Rust app requires it); the old
    `autoDiscoverAddons`/`preventSleep`/`language` keys are ignored with a
    warning.
 
-The Node **cache and playback state are not imported**. The new cache starts
-empty and `stateDir/state.db` is new; previously downloaded media is not
-recognized. Only the token, the URL and the configuration carry over.
+The Node **cache and playback state are not imported**; `stateDir/state.db`
+is new and only the token, the URL and the configuration carry over. Media
+already present in a reused `cacheDir` is not imported as state, but when a
+torrent is added again the native backend re-checks and adopts the existing
+files (the layout is the same), so a previously downloaded file is
+recognized after that recheck.
+
+Switching from qBittorrent to the native backend on the same `cacheDir`:
+stop qBittorrent first (or remove its torrents); two writers on one file
+corrupt it. Once qBittorrent is stopped, the native backend re-checks and
+adopts the existing files when torrents are added again.
 
 ## Development
 
@@ -260,16 +331,16 @@ recognized. Only the token, the URL and the configuration carry over.
 nix develop          # Rust toolchain, sqlite, qbittorrent-nox, nodejs, nixfmt
 scripts/check.sh     # rustfmt, clippy -D warnings, core purity, comment quota, cargo test
 cargo test
-cargo test --test it -- --ignored   # L3+L4: needs qbittorrent-nox, node and STREMIO_LOCAL_DEBRID_SRC
+cargo test --test it -- --ignored   # L3+L4: native and qBittorrent adapters; node and STREMIO_LOCAL_DEBRID_SRC for parity
 nix build
 nix flake check
 nix fmt
 ```
 
 The integration suite uses self-generated torrents and local mock servers on
-`127.0.0.1` only. The ignored tests include the qBittorrent L3 adapter and the
-L4 differential suite against the Node app (requires `node` and
-`STREMIO_LOCAL_DEBRID_SRC`); no public tracker, DHT or real addon is used.
+`127.0.0.1` only. The ignored tests include the native and qBittorrent L3
+adapters and the L4 differential suite against the Node app (requires `node`
+and `STREMIO_LOCAL_DEBRID_SRC`); no public tracker, DHT or real addon is used.
 
 ## Troubleshooting
 
@@ -277,14 +348,19 @@ L4 differential suite against the Node app (requires `node` and
   configuration error names the offending key, not its value.
 - **`token` configuration error:** the token must be 24-128 characters from
   `[A-Za-z0-9_-]`.
-- **qBittorrent login fails:** check `qbittorrent.url`, the username/password
-  file, or enable the localhost bypass. `curl http://127.0.0.1:8080/api/v2/app/version`
-  should answer.
-- **`foreignTorrent` (502):** the info hash already exists in qBittorrent
-  outside the configured category. Remove it there or choose another torrent.
-- **qBittorrent cannot write the cache:** both services must share the group;
-  `cacheDir` must be `2770`; qBittorrent needs `UMask = "0002"` and, when
-  sandboxed, `ReadWritePaths` for the cache directory.
+- **qBittorrent login fails (qBittorrent backend):** check `qbittorrent.url`,
+  the username/password file, or enable the localhost bypass.
+  `curl http://127.0.0.1:8080/api/v2/app/version` should answer.
+- **`foreignTorrent` (502, qBittorrent backend):** the info hash already exists
+  in qBittorrent outside the configured category. Remove it there or choose
+  another torrent.
+- **qBittorrent cannot write the cache (qBittorrent backend):** both services
+  must share the group; `cacheDir` must be `2770`; qBittorrent needs
+  `UMask = "0002"` and, when sandboxed, `ReadWritePaths` for the cache
+  directory.
+- **The native backend finds no peers:** open `native.listenPort` on TCP (and
+  UDP when `native.dht` is on) in the host firewall and the router, or enable
+  `native.upnp`.
 - **No Stremio Debrief sources in Stremio:** check the addon is installed at
   `/<token>/manifest.json`, the `sources` are reachable, and refresh addons in
   Stremio. The dashboard shows the detected sources.
@@ -303,6 +379,7 @@ L4 differential suite against the Node app (requires `node` and
 - [docs/CONTEXT.md](docs/CONTEXT.md): background and decisions
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): structure and types
 - [docs/PARITY.md](docs/PARITY.md): behaviour specification and test plan
-- [docs/QBITTORRENT.md](docs/QBITTORRENT.md): backend contract
+- [docs/QBITTORRENT.md](docs/QBITTORRENT.md): qBittorrent backend contract
+- [docs/NATIVE.md](docs/NATIVE.md): native backend facts and measurements
 - [docs/STATUS.md](docs/STATUS.md): task board
 - [docs/REPORT.md](docs/REPORT.md): build report and test evidence

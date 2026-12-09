@@ -1,17 +1,22 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::io::SeekFrom;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use stremio_debrief::backend::{
-    BackendError, BackendFileStatus, BackendRef, BackendTorrentStatus, Capabilities,
+    BackendError, BackendFileStatus, BackendRef, BackendStream, BackendTorrentStatus, Capabilities,
     DownloadBackend, Locator, Metadata, TorrentPhase, TorrentSource,
 };
 use stremio_debrief::core::torrent::{
     Availability, ChosenFile, FileChoice, FileIdx, FileKey, InfoHash, PieceMap, RangeRequest,
     RelPath, TorrentLayout, TorrentRef,
 };
+use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
 
 use super::Gate;
 
@@ -30,6 +35,7 @@ pub enum FakeMethod {
     Deselect,
     Availability,
     Locate,
+    OpenStream,
     Status,
     Stop,
     Remove,
@@ -62,6 +68,7 @@ struct Torrent {
     incomplete_ext: bool,
     peers: u32,
     speed: u64,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl Torrent {
@@ -104,6 +111,7 @@ impl Torrent {
             incomplete_ext: false,
             peers: 0,
             speed: 0,
+            notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -216,6 +224,7 @@ impl Torrent {
     fn release_to(&mut self, root: &Path, idx: FileIdx, target: u64) {
         self.write_prefix(root, idx, target);
         self.released.insert(idx, target);
+        self.notify.notify_waiters();
     }
 
     fn next_piece_end(&self, idx: FileIdx) -> Option<u64> {
@@ -310,6 +319,9 @@ struct Inner {
     cache_dir: PathBuf,
     capabilities: Mutex<Capabilities>,
     auto_complete: AtomicBool,
+    streaming: AtomicBool,
+    stream_parked: AtomicU64,
+    live_streams: AtomicU64,
     torrents: Mutex<HashMap<InfoHash, Torrent>>,
     foreign: Mutex<HashSet<InfoHash>>,
     calls: Mutex<Vec<Call>>,
@@ -333,6 +345,9 @@ impl Inner {
                 sequential: true,
             }),
             auto_complete: AtomicBool::new(false),
+            streaming: AtomicBool::new(false),
+            stream_parked: AtomicU64::new(0),
+            live_streams: AtomicU64::new(0),
             torrents: Mutex::new(HashMap::new()),
             foreign: Mutex::new(HashSet::new()),
             calls: Mutex::new(Vec::new()),
@@ -646,6 +661,140 @@ impl FakeBackend {
         self.inner.removed.lock().unwrap().push((hash, delete_data));
         Ok(())
     }
+
+    async fn do_open_stream(
+        &self,
+        r: &BackendRef,
+        f: &ChosenFile,
+        start: u64,
+    ) -> Result<Option<BackendStream>, BackendError> {
+        if !self.inner.streaming.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let hash = parse_ref(r);
+        self.record(FakeMethod::OpenStream, hash);
+        if let Some(error) = self.take_failure(FakeMethod::OpenStream) {
+            return Err(error);
+        }
+        let hash = hash.ok_or(BackendError::NotFound)?;
+        let (notify, incomplete) = {
+            let torrents = self.inner.torrents.lock().unwrap();
+            let torrent = torrents.get(&hash).ok_or(BackendError::NotFound)?;
+            (
+                torrent.notify.clone(),
+                torrent.incomplete_ext && !torrent.is_done(f.idx),
+            )
+        };
+        let mut path = self
+            .inner
+            .cache_dir
+            .join(hash.to_string())
+            .join(f.path.as_path());
+        if incomplete {
+            path = incomplete_path(&path);
+        }
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| BackendError::Unavailable(error.to_string()))?;
+        }
+        let mut file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .await
+            .map_err(|error| BackendError::Unavailable(error.to_string()))?;
+        file.seek(SeekFrom::Start(start))
+            .await
+            .map_err(|error| BackendError::Unavailable(error.to_string()))?;
+        self.inner.live_streams.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(Box::pin(StreamReader {
+            inner: self.inner.clone(),
+            hash,
+            idx: f.idx,
+            len: f.len().get(),
+            position: start,
+            notify,
+            file,
+            waiter: None,
+        })))
+    }
+}
+
+struct StreamReader {
+    inner: Arc<Inner>,
+    hash: InfoHash,
+    idx: FileIdx,
+    len: u64,
+    position: u64,
+    notify: Arc<tokio::sync::Notify>,
+    file: tokio::fs::File,
+    waiter: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl StreamReader {
+    fn available(&self) -> u64 {
+        let torrents = self.inner.torrents.lock().unwrap();
+        let released = torrents
+            .get(&self.hash)
+            .and_then(|torrent| torrent.released.get(&self.idx).copied())
+            .unwrap_or(0);
+        released.min(self.len).saturating_sub(self.position)
+    }
+}
+
+impl AsyncRead for StreamReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if this.available() > 0 {
+                this.waiter = None;
+                let before = buf.filled().len();
+                let poll = Pin::new(&mut this.file).poll_read(cx, buf);
+                if let Poll::Ready(Ok(())) = poll {
+                    this.position += (buf.filled().len() - before) as u64;
+                }
+                return poll;
+            }
+            if this.position >= this.len {
+                return Poll::Ready(Ok(()));
+            }
+            if this.waiter.is_none() {
+                let notify = this.notify.clone();
+                this.waiter = Some(Box::pin(async move {
+                    notify.notified().await;
+                }));
+            }
+            let ready = matches!(
+                this.waiter
+                    .as_mut()
+                    .expect("a waiter was just installed")
+                    .as_mut()
+                    .poll(cx),
+                Poll::Ready(())
+            );
+            if ready {
+                this.waiter = None;
+            } else if this.available() > 0 {
+                continue;
+            } else {
+                this.inner.stream_parked.fetch_add(1, Ordering::SeqCst);
+                return Poll::Pending;
+            }
+        }
+    }
+}
+
+impl Drop for StreamReader {
+    fn drop(&mut self) {
+        self.inner.live_streams.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn backend_ref(hash: InfoHash) -> BackendRef {
@@ -800,6 +949,21 @@ impl FakeHandle {
         let current = torrent.released.get(&idx).copied().unwrap_or(0);
         let target = current.saturating_add(bytes).min(len);
         torrent.release_to(&root, idx, target);
+    }
+
+    pub fn release_to(&self, hash: InfoHash, idx: FileIdx, target: u64) {
+        let root = self.inner.cache_dir.clone();
+        let mut torrents = self.inner.torrents.lock().unwrap();
+        let Some(torrent) = torrents.get_mut(&hash) else {
+            return;
+        };
+        if !torrent.selected_set.contains(&idx) {
+            return;
+        }
+        let Some(len) = torrent.file_len(idx) else {
+            return;
+        };
+        torrent.release_to(&root, idx, target.min(len));
     }
 
     pub fn arrive_pieces(&self, hash: InfoHash, count: usize) {
@@ -1008,6 +1172,18 @@ impl FakeHandle {
         self.inner.auto_complete.store(enabled, Ordering::SeqCst);
     }
 
+    pub fn set_streaming(&self, enabled: bool) {
+        self.inner.streaming.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn stream_parked(&self) -> u64 {
+        self.inner.stream_parked.load(Ordering::SeqCst)
+    }
+
+    pub fn live_streams(&self) -> u64 {
+        self.inner.live_streams.load(Ordering::SeqCst)
+    }
+
     pub fn ensures(&self) -> Vec<TorrentRef> {
         self.inner.ensures.lock().unwrap().clone()
     }
@@ -1176,6 +1352,15 @@ impl DownloadBackend for FakeBackend {
 
     async fn locate(&self, r: &BackendRef, f: &ChosenFile) -> Result<Locator, BackendError> {
         self.do_locate(r, f)
+    }
+
+    async fn open_stream(
+        &self,
+        r: &BackendRef,
+        f: &ChosenFile,
+        start: u64,
+    ) -> Result<Option<BackendStream>, BackendError> {
+        self.do_open_stream(r, f, start).await
     }
 
     async fn status(&self) -> Result<Vec<BackendTorrentStatus>, BackendError> {

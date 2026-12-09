@@ -7,8 +7,8 @@ use serde_json::Value;
 use url::Url;
 
 use crate::backend::{
-    BackendError, BackendFileStatus, BackendRef, BackendTorrentStatus, Capabilities,
-    DownloadBackend, Locator, Metadata, TorrentPhase, TorrentSource,
+    BackendError, BackendFileStatus, BackendRef, BackendStream, BackendTorrentStatus, Capabilities,
+    DownloadBackend, Locator, Metadata, TorrentPhase, TorrentSource, remove_cache_dir,
 };
 use crate::core::torrent::{
     Availability, ChosenFile, FileIdx, FileKey, InfoHash, PieceMap, RelPath, TorrentLayout,
@@ -408,26 +408,8 @@ impl QbitBackend {
         }
     }
 
-    async fn clean_cache(&self, hash: InfoHash) -> Result<(), BackendError> {
-        let dir = self.cache_dir.join(hash.to_string());
-        let metadata = match tokio::fs::symlink_metadata(&dir).await {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(io(error)),
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(BackendError::UnsafePath);
-        }
-        let cache = tokio::fs::canonicalize(&self.cache_dir).await.map_err(io)?;
-        let resolved = tokio::fs::canonicalize(&dir).await.map_err(io)?;
-        if resolved != cache.join(hash.to_string()) {
-            return Err(BackendError::UnsafePath);
-        }
-        tokio::fs::remove_dir_all(&dir).await.map_err(io)
-    }
-
     async fn clean_cache_or_log(&self, hash: InfoHash) {
-        if let Err(error) = self.clean_cache(hash).await {
+        if let Err(error) = remove_cache_dir(&self.cache_dir, hash).await {
             tracing::warn!(%error, "cache cleanup after torrent removal failed");
         }
     }
@@ -635,6 +617,15 @@ impl DownloadBackend for QbitBackend {
             return Ok(Locator::LocalPath(incomplete));
         }
         Ok(Locator::LocalPath(path))
+    }
+
+    async fn open_stream(
+        &self,
+        _r: &BackendRef,
+        _f: &ChosenFile,
+        _start: u64,
+    ) -> Result<Option<BackendStream>, BackendError> {
+        Ok(None)
     }
 
     async fn status(&self) -> Result<Vec<BackendTorrentStatus>, BackendError> {
