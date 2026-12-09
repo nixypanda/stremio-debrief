@@ -1081,6 +1081,7 @@ impl AddForm {
         }
     }
 
+    #[cfg(test)]
     fn field(&self, name: &str) -> Option<&str> {
         self.fields
             .iter()

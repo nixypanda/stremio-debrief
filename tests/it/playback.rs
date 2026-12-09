@@ -12,6 +12,7 @@ use stremio_debrief::service::{Debrief, PlayBody};
 use stremio_debrief::store::Store;
 
 use super::support::fake_backend::{FakeBackend, SeedTorrent};
+use super::support::server::{TestConfig, TestServer};
 use super::support::torrent_builder::{TorrentBuilder, content};
 
 fn assert_shareable<T: Send + Sync + 'static>() {}
@@ -132,4 +133,56 @@ async fn smoke_cold_play_streams_whole_file() {
     assert_eq!(tail.as_ref(), &source[source.len() - 1000..]);
 
     debrief.shutdown().await;
+}
+
+#[tokio::test]
+async fn smoke_cold_play_over_http() {
+    let server = TestServer::start(TestConfig::default()).await;
+    let source = content(9, 40_000);
+    let built = TorrentBuilder::new("http-smoke")
+        .piece_len(16 * 1024)
+        .file("http-smoke/video.mp4", source.clone())
+        .build();
+    let hash = server.fake().seed(SeedTorrent {
+        torrent: built.bytes.clone(),
+        files: built.files.clone(),
+        trackers: Vec::new(),
+        web_seeds: Vec::new(),
+        private: false,
+    });
+    let descriptor = PlayDescriptor {
+        torrent: TorrentRef {
+            hash,
+            choice: FileChoice::Exact(FileIdx::new(0)),
+            trackers: Vec::new(),
+            web_seeds: Vec::new(),
+            private: false,
+            filename_hint: None,
+        },
+        origin: Origin {
+            content: ContentRef {
+                kind: StremioType::parse("movie").unwrap(),
+                id: ContentId::Movie(ImdbId::parse("tt7654321").unwrap()),
+            },
+            source: SourceId::new("smoke"),
+        },
+    };
+    let response = server
+        .client()
+        .get(server.play_url(&descriptor, None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .unwrap(),
+        source.len().to_string().as_str()
+    );
+    server.fake().arrive_all(hash);
+    let received = response.bytes().await.unwrap();
+    assert_eq!(received.as_ref(), source.as_slice());
+    server.shutdown().await;
 }

@@ -1134,10 +1134,6 @@ mod tests {
                 ts(NOW),
             )
         }
-
-        fn startup(&self, cursor: Option<&PlaybackCursor>) -> Vec<Action> {
-            on_startup(&self.entries, cursor)
-        }
     }
 
     fn forced() -> Scenario {

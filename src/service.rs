@@ -1048,7 +1048,6 @@ impl<B: DownloadBackend> Inner<B> {
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
         let mut file = options.open(self.torrent_path(hash)).await?;
@@ -2420,7 +2419,6 @@ async fn create_private_dir(path: &Path) -> std::io::Result<()> {
     builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
     builder.create(path).await
