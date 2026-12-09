@@ -7,6 +7,10 @@ States: `todo`, `doing (<agent/branch>)`, `review`, `done`, `blocked (<reason>)`
 
 Decisions needed from the owner: (1) licence of this repository (the copied frontend credits the MIT-PoU Node project); (2) whether to build the optional Node cache importer (T9.2); (3) whether to run the Creative Commons smoke test (PARITY 7.6) on a real TV.
 
+## Known issues
+
+- `tests/it/qbit.rs::l3_qbit_round_trip` failed once in a full `--ignored` run under heavy parallel load and passed in 13 later attempts (12 under artificial load). Root cause not found. Unverified candidate changes (port allocator, startup retry, longer phase deadlines, polling after add) are on the local branch `flaky-l3` and were not merged. Investigation paused by the owner.
+
 ## Comment ledger (quota 10; ARCHITECTURE §1.5)
 
 | # | file:line | why the code cannot say it |
