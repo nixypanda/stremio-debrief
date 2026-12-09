@@ -14,7 +14,7 @@ use crate::core::stremio::{
 };
 use crate::core::torrent::Tracker;
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawConfig {
     pub host: Option<String>,
@@ -27,6 +27,7 @@ pub struct RawConfig {
     pub min_free_bytes: Option<u64>,
     pub prefetch_episodes: Option<u8>,
     pub metadata_source: Option<String>,
+    #[serde(default, deserialize_with = "lenient_sources")]
     pub sources: Option<Vec<RawSource>>,
     pub default_trackers: Option<Vec<String>>,
     pub metadata_timeout_ms: Option<u64>,
@@ -38,7 +39,50 @@ pub struct RawConfig {
     pub extra: HashMap<String, serde_json::Value>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+impl fmt::Debug for RawConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("base_url", &self.base_url)
+            .field("token", &self.token.as_ref().map(|_| ".."))
+            .field("cache_dir", &self.cache_dir)
+            .field("state_dir", &self.state_dir)
+            .field("max_cache_bytes", &self.max_cache_bytes)
+            .field("min_free_bytes", &self.min_free_bytes)
+            .field("prefetch_episodes", &self.prefetch_episodes)
+            .field(
+                "metadata_source",
+                &self.metadata_source.as_ref().map(|_| ".."),
+            )
+            .field("sources", &self.sources.as_ref().map(Vec::len))
+            .field(
+                "default_trackers",
+                &self.default_trackers.as_ref().map(Vec::len),
+            )
+            .field("metadata_timeout_ms", &self.metadata_timeout_ms)
+            .field("idle_release_ms", &self.idle_release_ms)
+            .field("maintenance_interval_ms", &self.maintenance_interval_ms)
+            .field("addon_refresh_ms", &self.addon_refresh_ms)
+            .field("backend", &self.backend)
+            .finish_non_exhaustive()
+    }
+}
+
+fn lenient_sources<'de, D>(deserializer: D) -> Result<Option<Vec<RawSource>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
+    Ok(entries.map(|entries| {
+        entries
+            .into_iter()
+            .filter_map(|entry| serde_json::from_value(entry).ok())
+            .collect()
+    }))
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawSource {
     pub name: Option<String>,
@@ -46,7 +90,17 @@ pub struct RawSource {
     pub manifest: Option<serde_json::Value>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+impl fmt::Debug for RawSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawSource")
+            .field("name", &self.name)
+            .field("manifest_url", &"..")
+            .field("manifest", &self.manifest.as_ref().map(|_| ".."))
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawBackend {
     pub kind: String,
@@ -56,6 +110,18 @@ pub struct RawBackend {
     pub category: Option<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl fmt::Debug for RawBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawBackend")
+            .field("kind", &self.kind)
+            .field("url", &"..")
+            .field("username", &self.username.as_ref().map(|_| ".."))
+            .field("password_file", &self.password_file.as_ref().map(|_| ".."))
+            .field("category", &self.category)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone)]
@@ -142,6 +208,28 @@ impl Config {
     pub fn backend(&self) -> &BackendConfig {
         &self.backend
     }
+
+    pub fn with_bound_port(mut self, port: u16) -> Self {
+        if self.listen.port == 0
+            && let Some(base) = BaseUrl::for_host(&self.listen.host, port)
+        {
+            self.base_url = base;
+        }
+        self
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, ConfigError> {
+        let raw: RawConfig = serde_json::from_str(text).map_err(|error| {
+            let line = error.line();
+            let column = error.column();
+            ConfigError::Json {
+                line,
+                column,
+                key: json_key(&error, text).unwrap_or_else(|| "document".to_string()),
+            }
+        })?;
+        Self::try_from(raw)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,6 +252,15 @@ impl BaseUrl {
         }
         let text = url.as_str().trim_end_matches('/').to_string();
         Ok(Self { url, text })
+    }
+
+    fn for_host(host: &str, port: u16) -> Option<Self> {
+        let host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        Self::parse(&format!("http://{host}:{port}")).ok()
     }
 
     pub fn as_str(&self) -> &str {
@@ -210,7 +307,7 @@ impl fmt::Debug for Config {
             .field("limits", &self.limits)
             .field("prefetch", &self.prefetch)
             .field("sources", &self.sources.len())
-            .field("default_trackers", &self.default_trackers)
+            .field("default_trackers", &self.default_trackers.len())
             .field("metadata_timeout", &self.metadata_timeout)
             .field("idle_release", &self.idle_release)
             .field("maintenance_interval", &self.maintenance_interval)
@@ -219,7 +316,7 @@ impl fmt::Debug for Config {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum BackendConfig {
     QBittorrent {
         url: Url,
@@ -227,6 +324,25 @@ pub enum BackendConfig {
         password_file: Option<PathBuf>,
         category: Option<String>,
     },
+}
+
+impl fmt::Debug for BackendConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::QBittorrent {
+                url,
+                username,
+                password_file,
+                category,
+            } => f
+                .debug_struct("QBittorrent")
+                .field("url", &url.origin().ascii_serialization())
+                .field("username", &username.as_ref().map(|_| ".."))
+                .field("password_file", &password_file.as_ref().map(|_| ".."))
+                .field("category", category)
+                .finish(),
+        }
+    }
 }
 
 impl TryFrom<RawConfig> for Config {
@@ -301,6 +417,9 @@ impl TryFrom<RawConfig> for Config {
             .filter_map(|raw| Tracker::parse(raw))
             .collect();
         let backend = backend.ok_or(ConfigError::Missing("backend"))?;
+        for key in backend.extra.keys() {
+            tracing::warn!(key = %key, "ignoring backend configuration key");
+        }
         if backend.kind != "qbittorrent" {
             return Err(ConfigError::Invalid("backend.kind".to_string()));
         }
@@ -328,50 +447,46 @@ impl TryFrom<RawConfig> for Config {
             addon_refresh: millis(addon_refresh_ms, 60_000),
             backend: BackendConfig::QBittorrent {
                 url: backend_url,
-                username: backend.username,
-                password_file: backend.password_file,
-                category: backend.category,
+                username: backend.username.filter(|value| !value.is_empty()),
+                password_file: backend
+                    .password_file
+                    .filter(|path| !path.as_os_str().is_empty()),
+                category: backend.category.filter(|value| !value.is_empty()),
             },
         })
     }
 }
 
 fn millis(value: Option<u64>, fallback: u64) -> Duration {
-    Duration::from_millis(match value {
+    let millis = match value {
         None | Some(0) => fallback,
         Some(value) => value,
-    })
+    };
+    Duration::from_millis(millis.min(i32::MAX as u64))
 }
 
 fn is_self(url: &Url, token: &Token, base: &BaseUrl) -> bool {
-    url.port_or_known_default() == base.url.port_or_known_default()
-        && url.path().starts_with(&format!("/{}/", token.as_str()))
+    url.port() == base.url.port() && url.path().starts_with(&format!("/{}/", token.as_str()))
 }
 
-fn type_list(value: &serde_json::Value) -> Vec<StremioType> {
-    value
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str())
-                .filter_map(StremioType::parse)
-                .collect()
-        })
-        .unwrap_or_default()
+fn type_list(value: &serde_json::Value) -> Option<Vec<StremioType>> {
+    value.as_array().map(|items| {
+        items
+            .iter()
+            .filter_map(|item| item.as_str())
+            .filter_map(StremioType::parse)
+            .collect()
+    })
 }
 
-fn prefix_list(value: &serde_json::Value) -> Vec<String> {
-    value
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+fn prefix_list(value: &serde_json::Value) -> Option<Vec<String>> {
+    value.as_array().map(|items| {
+        items
+            .iter()
+            .filter_map(|item| item.as_str())
+            .map(str::to_string)
+            .collect()
+    })
 }
 
 fn parse_manifest(value: &serde_json::Value) -> AddonManifest {
@@ -384,8 +499,8 @@ fn parse_manifest(value: &serde_json::Value) -> AddonManifest {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let types = value.get("types").map(type_list);
-    let id_prefixes = value.get("idPrefixes").map(prefix_list);
+    let types = value.get("types").and_then(type_list);
+    let id_prefixes = value.get("idPrefixes").and_then(prefix_list);
     let mut stream = Vec::new();
     let mut meta = Vec::new();
     if let Some(resources) = value.get("resources").and_then(serde_json::Value::as_array) {
@@ -405,8 +520,8 @@ fn parse_manifest(value: &serde_json::Value) -> AddonManifest {
                     (
                         name,
                         ResourceScope {
-                            types: object.get("types").map(type_list),
-                            id_prefixes: object.get("idPrefixes").map(prefix_list),
+                            types: object.get("types").and_then(type_list),
+                            id_prefixes: object.get("idPrefixes").and_then(prefix_list),
                         },
                     )
                 }
@@ -435,11 +550,12 @@ fn addon_source(
     base: &BaseUrl,
     seen: &mut HashSet<String>,
 ) -> Option<StreamAddonUrl> {
+    let entry_name = entry.name.as_deref().filter(|name| !name.is_empty());
     let manifest = match entry.manifest.as_ref() {
         Some(value) => parse_manifest(value),
         None => {
             let mut manifest = AddonManifest::default_stream();
-            manifest.name = entry.name.clone().unwrap_or_default();
+            manifest.name = entry_name.unwrap_or_default().to_string();
             manifest
         }
     };
@@ -458,8 +574,8 @@ fn addon_source(
     }
     let name = if !manifest.name.is_empty() {
         manifest.name.clone()
-    } else if let Some(name) = &entry.name {
-        name.clone()
+    } else if let Some(name) = entry_name {
+        name.to_string()
     } else if let Some(id) = &manifest.id {
         id.clone()
     } else {
@@ -475,8 +591,44 @@ pub enum ConfigError {
     Missing(&'static str),
     #[error("{0}")]
     Invalid(String),
+    #[error("invalid JSON at line {line} column {column}: {key}")]
+    Json {
+        line: usize,
+        column: usize,
+        key: String,
+    },
     #[error(transparent)]
     Limits(#[from] CacheLimitsError),
+}
+
+fn json_key(error: &serde_json::Error, text: &str) -> Option<String> {
+    let message = error.to_string();
+    for marker in ["missing field `", "unknown field `", "duplicate field `"] {
+        if let Some(rest) = message.split(marker).nth(1) {
+            return Some(rest.split('`').next()?.to_string());
+        }
+    }
+    let mut offset = 0;
+    for (index, line_text) in text.split_inclusive('\n').enumerate() {
+        if index + 1 == error.line() {
+            offset += error.column().saturating_sub(1);
+            break;
+        }
+        offset += line_text.len();
+    }
+    offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let before = &text[..offset];
+    let quotes: Vec<usize> = before.match_indices('"').map(|(index, _)| index).collect();
+    for pair in quotes.windows(2).rev() {
+        let token = &before[pair[0] + 1..pair[1]];
+        if before[pair[1] + 1..].trim_start().starts_with(':') {
+            return Some(token.to_string());
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -607,6 +759,18 @@ mod tests {
                 None => assert!(result.is_err(), "{input}"),
             }
         }
+
+        let fixed = cfg(json!({})).unwrap();
+        assert_eq!(
+            fixed.clone().with_bound_port(4321).base_url().as_str(),
+            "http://127.0.0.1:7810"
+        );
+        let ephemeral = cfg(json!({ "port": 0 })).unwrap();
+        assert_eq!(
+            ephemeral.clone().with_bound_port(4321).base_url().as_str(),
+            "http://127.0.0.1:4321"
+        );
+        assert_eq!(ephemeral.listen().port, 0);
     }
 
     #[test]
@@ -637,6 +801,7 @@ mod tests {
             ("maintenanceIntervalMs", 0, Duration::from_secs(5)),
             ("addonRefreshMs", 0, Duration::from_secs(60)),
             ("addonRefreshMs", 1500, Duration::from_millis(1500)),
+            ("metadataTimeoutMs", u64::MAX, Duration::from_millis(i32::MAX as u64)),
         ];
         for (key, value, expected) in rows {
             let config = cfg(json!({ (*key): value })).unwrap();
@@ -663,10 +828,12 @@ mod tests {
             (json!([{ "manifestUrl": "http://addon.example/manifest.json" }, { "manifestUrl": "http://addon.example/manifest.json" }]), 1),
             (json!([{ "manifestUrl": "http://addon.example/manifest.json", "manifest": { "id": "local.stremio.cache", "resources": ["stream"] } }]), 0),
             (json!([{ "manifestUrl": self_url }]), 0),
+            (json!([{ "manifestUrl": format!("http://127.0.0.1:7810/{T24}x/manifest.json") }]), 1),
             (json!([{ "manifestUrl": "http://127.0.0.1:7810/other/manifest.json" }]), 1),
             (json!([{ "manifestUrl": "http://127.0.0.1:7811/x/manifest.json" }]), 1),
             (json!([{ "manifestUrl": "http://addon.example/stremio/v1" }]), 0),
             (json!([{ "manifestUrl": "not a url" }]), 0),
+            (json!([{}, { "manifestUrl": 5 }, { "manifestUrl": "http://addon.example/manifest.json" }]), 1),
             (json!([{ "manifestUrl": "http://addon.example/manifest.json", "manifest": { "resources": ["catalog"] } }]), 0),
             (json!([{ "manifestUrl": "http://addon.example/manifest.json", "manifest": { "resources": ["meta"] } }]), 1),
         ];
@@ -682,6 +849,15 @@ mod tests {
         let scope = &scoped.sources()[0].manifest.stream[0];
         assert_eq!(type_names(scope.types.as_ref().unwrap()), ["movie"]);
         assert_eq!(scope.id_prefixes.as_deref(), Some(&["tt".to_string()][..]));
+
+        let loose = cfg(json!({ "sources": [{
+            "manifestUrl": "http://addon.example/manifest.json",
+            "manifest": { "resources": ["stream"], "types": "movie", "idPrefixes": 5 }
+        }] }))
+        .unwrap();
+        let scope = &loose.sources()[0].manifest.stream[0];
+        assert!(scope.types.is_none());
+        assert!(scope.id_prefixes.is_none());
 
         let object = cfg(json!({ "sources": [{
             "manifestUrl": "http://addon.example/manifest.json",
@@ -710,12 +886,21 @@ mod tests {
         let names: &[(Value, &str)] = &[
             (json!({ "manifestUrl": "http://addon.example/manifest.json", "name": "Mine", "manifest": { "resources": ["stream"] } }), "Mine"),
             (json!({ "manifestUrl": "http://addon.example/manifest.json" }), "Torrent"),
+            (json!({ "manifestUrl": "http://addon.example/manifest.json", "name": "" }), "Torrent"),
+            (json!({ "manifestUrl": "http://addon.example/manifest.json", "name": "", "manifest": { "id": "com.example", "resources": ["stream"] } }), "com.example"),
             (json!({ "manifestUrl": "http://addon.example/manifest.json", "manifest": { "id": "com.example", "resources": ["stream"] } }), "com.example"),
         ];
         for (entry, expected) in names {
             let config = cfg(json!({ "sources": [entry.clone()] })).unwrap();
             assert_eq!(config.sources()[0].manifest.name, *expected);
         }
+
+        let default_port = cfg(json!({
+            "baseUrl": "http://127.0.0.1",
+            "sources": [{ "manifestUrl": format!("https://127.0.0.1/{T24}/manifest.json") }]
+        }))
+        .unwrap();
+        assert!(default_port.sources().is_empty());
 
         let metadata =
             cfg(json!({ "metadataSource": "http://meta.example/manifest.json" })).unwrap();
@@ -819,6 +1004,30 @@ mod tests {
                 .is_err()
         );
         assert!(cfg(json!({ "backend": { "kind": "qbittorrent", "url": "nope" } })).is_err());
+        assert!(
+            cfg(json!({ "backend": { "kind": "qbittorrent", "url": "ftp://127.0.0.1" } })).is_err()
+        );
+        let empty = cfg(json!({ "backend": {
+            "kind": "qbittorrent",
+            "url": "http://127.0.0.1:8080",
+            "username": "",
+            "passwordFile": "",
+            "category": "",
+            "unknownBackendKey": 1
+        } }))
+        .unwrap();
+        match empty.backend() {
+            BackendConfig::QBittorrent {
+                username,
+                password_file,
+                category,
+                ..
+            } => {
+                assert!(username.is_none());
+                assert!(password_file.is_none());
+                assert!(category.is_none());
+            }
+        }
         assert!(matches!(
             Config::try_from(without("backend")),
             Err(ConfigError::Missing("backend"))
@@ -827,13 +1036,62 @@ mod tests {
 
     #[test]
     fn config_debug_redacts_secrets_table() {
-        let config = cfg(json!({
+        let raw = raw(json!({
             "token": T24,
-            "sources": [{ "manifestUrl": "http://user:secret@127.0.0.1:1/manifest.json" }]
-        }))
-        .unwrap();
-        let debug = format!("{config:?}");
-        assert!(!debug.contains(T24));
-        assert!(!debug.contains("secret"));
+            "metadataSource": "http://meta.example/manifest.json",
+            "defaultTrackers": ["https://tracker.example/announce?passkey=tracker-secret"],
+            "sources": [{ "manifestUrl": "http://user:source-secret@127.0.0.1:1/manifest.json" }],
+            "backend": {
+                "kind": "qbittorrent",
+                "url": "http://user:backend-secret@127.0.0.1:8080",
+                "username": "backend-user",
+                "passwordFile": "/run/secrets/password-file"
+            }
+        }));
+        let config = Config::try_from(raw.clone()).unwrap();
+        let source = raw.sources.as_ref().unwrap()[0].clone();
+        let backend = raw.backend.as_ref().unwrap().clone();
+        let outputs = [
+            format!("{raw:?}"),
+            format!("{source:?}"),
+            format!("{backend:?}"),
+            format!("{config:?}"),
+            format!("{:?}", config.token()),
+            format!("{:?}", config.backend()),
+        ];
+        for secret in [
+            T24,
+            "source-secret",
+            "tracker-secret",
+            "backend-secret",
+            "backend-user",
+            "password-file",
+            "meta.example",
+        ] {
+            for output in &outputs {
+                assert!(!output.contains(secret), "{secret} leaked in {output}");
+            }
+        }
+    }
+
+    #[test]
+    fn config_from_json_reports_location_without_values() {
+        let config = Config::from_json(&base().to_string()).unwrap();
+        assert_eq!(config.token().as_str(), T24);
+
+        let error =
+            Config::from_json("{\n  \"port\": \"secret-value\",\n  \"token\": \"secret-token\"\n}")
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("line 2"), "{error}");
+        assert!(error.contains("column"), "{error}");
+        assert!(error.contains("port"), "{error}");
+        assert!(!error.contains("secret-value"), "{error}");
+        assert!(!error.contains("secret-token"), "{error}");
+
+        let missing = Config::from_json("{\"host\": \"127.0.0.1\"}")
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("port"), "{missing}");
     }
 }

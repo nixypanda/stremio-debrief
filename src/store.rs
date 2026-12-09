@@ -38,16 +38,10 @@ impl Store {
     }
 
     pub async fn load_torrents(&self) -> Result<Vec<TorrentEntry>, StoreError> {
-        let mut headers: HashMap<InfoHash, TorrentHeader> = HashMap::new();
+        let mut tx = self.pool.begin().await?;
         let torrent_rows = sqlx::query("SELECT hash, run, peers_json FROM torrents ORDER BY rowid")
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?;
-        for row in torrent_rows {
-            let hash = parse_hash(&col::<String>(&row, Torrents::Hash)?)?;
-            let run = parse_run(&col::<String>(&row, Torrents::Run)?)?;
-            let peers = parse_peers(&col::<String>(&row, Torrents::PeersJson)?)?;
-            headers.insert(hash, TorrentHeader { run, peers });
-        }
 
         let (sql, values) = Query::select()
             .columns([
@@ -72,8 +66,17 @@ impl Store {
             .order_by(Files::Idx, Order::Asc)
             .build(SqliteQueryBuilder);
         let file_rows = sqlx::query_with(AssertSqlSafe(sql), SqlxValues(values))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?;
+        tx.commit().await?;
+
+        let mut headers: HashMap<InfoHash, TorrentHeader> = HashMap::new();
+        for row in torrent_rows {
+            let hash = parse_hash(&col::<String>(&row, Torrents::Hash)?)?;
+            let run = parse_run(&col::<String>(&row, Torrents::Run)?)?;
+            let peers = parse_peers(&col::<String>(&row, Torrents::PeersJson)?)?;
+            headers.insert(hash, TorrentHeader { run, peers });
+        }
 
         let mut grouped: Vec<(InfoHash, Vec<CachedFile>)> = Vec::new();
         let mut position: HashMap<InfoHash, usize> = HashMap::new();
@@ -116,6 +119,9 @@ impl Store {
         };
         let kind = StremioType::parse(&col::<String>(&row, Cursor::Kind)?)
             .ok_or_else(|| StoreError::Corrupt("playback_cursor.kind".into()))?;
+        if !kind.is_episodic() {
+            return Err(StoreError::Corrupt("playback_cursor.kind".into()));
+        }
         let ContentId::Episode(episode) = content_id(&col::<String>(&row, Cursor::ContentId)?)
         else {
             return Err(StoreError::Corrupt("playback_cursor.content_id".into()));
@@ -420,6 +426,13 @@ where
 }
 
 fn parse_hash(raw: &str) -> Result<InfoHash, StoreError> {
+    let canonical = raw.len() == 40
+        && raw
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if !canonical {
+        return Err(StoreError::Corrupt("info hash".into()));
+    }
     raw.parse()
         .map_err(|_| StoreError::Corrupt("info hash".into()))
 }
@@ -590,6 +603,7 @@ enum Cursor {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::Arc;
 
     use sqlx::Connection;
     use sqlx::sqlite::SqliteConnection;
@@ -798,6 +812,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn store_upsert_updates_file() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = Store::open(&dir.path().join("state.sqlite3"))
+            .await
+            .expect("open");
+        let before = CachedFile {
+            len: ByteLen::new(100).expect("len"),
+            progress: FileProgress::Downloading,
+            ..file(0, "a.mp4", 1)
+        };
+        store
+            .save_torrent(&entry(A, RunState::Active, vec![before]))
+            .await
+            .expect("save");
+        let after = CachedFile {
+            len: ByteLen::new(200).expect("len"),
+            progress: FileProgress::Complete,
+            ..file(0, "a.mp4", 1)
+        };
+        store
+            .save_torrent(&entry(A, RunState::Active, vec![after]))
+            .await
+            .expect("save");
+        let loaded = store.load_torrents().await.expect("load");
+        let saved: Vec<&CachedFile> = loaded[0].files().collect();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].len, ByteLen::new(200).expect("len"));
+        assert_eq!(saved[0].progress, FileProgress::Complete);
+    }
+
+    #[tokio::test]
+    async fn store_load_is_snapshot_consistent() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = Arc::new(
+            Store::open(&dir.path().join("state.sqlite3"))
+                .await
+                .expect("open"),
+        );
+        let seeded = entry(A, RunState::Active, vec![file(0, "a.mp4", 1)]);
+        store.save_torrent(&seeded).await.expect("seed");
+        let writer = {
+            let store = Arc::clone(&store);
+            let seeded = seeded.clone();
+            tokio::spawn(async move {
+                loop {
+                    store.save_torrent(&seeded).await.expect("save");
+                    store.delete_torrent(hash(A)).await.expect("delete");
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        for _ in 0..300 {
+            let loaded = store.load_torrents().await.expect("consistent load");
+            assert!(loaded.len() <= 1);
+        }
+        writer.abort();
+    }
+
+    #[tokio::test]
     async fn store_order_follows_added_at() {
         let dir = TempDir::new().expect("tempdir");
         let store = Store::open(&dir.path().join("state.sqlite3"))
@@ -878,6 +951,15 @@ mod tests {
             store.load_cursor().await,
             Err(StoreError::Corrupt(_))
         ));
+        store.save_cursor(Some(&cursor)).await.expect("save");
+        sqlx::query("UPDATE playback_cursor SET kind = 'movie'")
+            .execute(&store.pool)
+            .await
+            .expect("plant kind");
+        assert!(matches!(
+            store.load_cursor().await,
+            Err(StoreError::Corrupt(_))
+        ));
     }
 
     #[tokio::test]
@@ -890,8 +972,12 @@ mod tests {
                 r#"UPDATE torrents SET peers_json = '{"trackers":["nope"],"webSeeds":[],"private":false}'"#,
             ),
             ("hash", "UPDATE torrents SET hash = 'abcd'"),
+            ("hash case", "UPDATE torrents SET hash = upper(hash)"),
             ("path", "UPDATE files SET path = '../x.mp4'"),
             ("len", "UPDATE files SET len = 0"),
+            ("len negative", "UPDATE files SET len = -1"),
+            ("paused negative", "UPDATE files SET paused_downloaded = -1"),
+            ("idx overflow", "UPDATE files SET idx = 4294967297"),
             ("last_access type", "UPDATE files SET last_access = 'x'"),
             ("progress", "UPDATE files SET progress = 'weird'"),
             (
@@ -910,7 +996,7 @@ mod tests {
             let path = dir.path().join("state.sqlite3");
             let store = Store::open(&path).await.expect("open");
             store
-                .save_torrent(&entry(A, RunState::Active, vec![file(0, "a.mp4", 1)]))
+                .save_torrent(&entry(0xab, RunState::Active, vec![file(0, "a.mp4", 1)]))
                 .await
                 .expect("save");
             plant(&path, sql).await;
