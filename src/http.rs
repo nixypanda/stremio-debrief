@@ -135,7 +135,15 @@ async fn dispatch<B: DownloadBackend>(
     headers: HeaderMap,
 ) -> Response {
     let head = method == Method::HEAD;
-    let mut segments = uri.path().split('/').filter(|segment| !segment.is_empty());
+    let target = uri
+        .path_and_query()
+        .map(|path| path.as_str())
+        .unwrap_or("/");
+    let url = match normalize_target(debrief.config().base_url().as_str(), target) {
+        Ok(url) => url,
+        Err(_) => return fault_message(StatusCode::BAD_GATEWAY, "Invalid URL", head),
+    };
+    let mut segments = url.path().split('/').filter(|segment| !segment.is_empty());
     let Some(raw_token) = segments.next() else {
         return fault(StatusCode::NOT_FOUND, "notFound", head);
     };
@@ -148,15 +156,8 @@ async fn dispatch<B: DownloadBackend>(
         if method != Method::POST {
             return fault(StatusCode::METHOD_NOT_ALLOWED, "invalidMethod", head);
         }
-        if let Some(origin) = headers.get(ORIGIN) {
-            let expected = Url::parse(debrief.config().base_url().as_str())
-                .expect("baseUrl is a valid URL")
-                .origin()
-                .ascii_serialization();
-            let actual = String::from_utf8_lossy(origin.as_bytes());
-            if !actual.is_empty() && actual != expected {
-                return fault(StatusCode::FORBIDDEN, "invalidSource", head);
-            }
+        if !origin_allowed(&headers, debrief.config().base_url().as_str()) {
+            return fault(StatusCode::FORBIDDEN, "invalidSource", head);
         }
         let hash = match TorrentPath::parse(rest[1]) {
             Ok(hash) => hash,
@@ -204,6 +205,30 @@ fn addon_base<B: DownloadBackend>(debrief: &Debrief<B>, token: &TokenPath) -> St
     )
 }
 
+fn normalize_target(base: &str, target: &str) -> Result<Url, url::ParseError> {
+    Url::parse(base)?.join(target)
+}
+
+fn origin_allowed(headers: &HeaderMap, base: &str) -> bool {
+    let origins: Vec<String> = headers
+        .get_all(ORIGIN)
+        .iter()
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+        .collect();
+    if origins.is_empty() {
+        return true;
+    }
+    let actual = origins.join(", ");
+    if actual.is_empty() {
+        return true;
+    }
+    let expected = Url::parse(base)
+        .expect("baseUrl is a valid URL")
+        .origin()
+        .ascii_serialization();
+    actual == expected
+}
+
 fn percent_decode(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -249,12 +274,16 @@ fn bytes_response(
 }
 
 fn json_response(status: StatusCode, value: &Value, head: bool) -> Response {
-    bytes_response(
+    let mut response = bytes_response(
         status,
         "application/json",
         serde_json::to_vec(value).expect("a JSON value serializes"),
         head,
-    )
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 fn html_response(status: StatusCode, html: String, head: bool) -> Response {
@@ -465,10 +494,10 @@ async fn streams<B: DownloadBackend>(
     head: bool,
 ) -> Response {
     let Some(kind) = percent_decode(kind) else {
-        return fault(StatusCode::NOT_FOUND, "notFound", head);
+        return fault_message(StatusCode::BAD_GATEWAY, "URI malformed", head);
     };
     let Some(id) = percent_decode(&id[..id.len() - 5]) else {
-        return fault(StatusCode::NOT_FOUND, "notFound", head);
+        return fault_message(StatusCode::BAD_GATEWAY, "URI malformed", head);
     };
     let Some(content) = ContentPath::parse(&kind, &id) else {
         return json_response(StatusCode::OK, &streams_value(Vec::new()), head);
@@ -595,5 +624,182 @@ async fn control<B: DownloadBackend>(
             )
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_responses_disable_caching() {
+        let value = serde_json::json!({ "error": "Not found." });
+        for response in [
+            json_response(StatusCode::OK, &value, false),
+            json_response(StatusCode::NOT_FOUND, &value, false),
+            fault(StatusCode::METHOD_NOT_ALLOWED, "invalidMethod", false),
+            fault_message(StatusCode::BAD_GATEWAY, "URI malformed", false),
+        ] {
+            assert_eq!(response.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+            assert_eq!(
+                response.headers().get(CONTENT_TYPE).unwrap(),
+                "application/json"
+            );
+        }
+        let html = html_response(StatusCode::OK, "<p>x</p>".into(), false);
+        assert_eq!(html.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+        let asset = asset("style.css", false);
+        assert_eq!(
+            asset.headers().get(CACHE_CONTROL).unwrap(),
+            "private, max-age=3600"
+        );
+    }
+
+    #[test]
+    fn error_status_table() {
+        let rows = [
+            (ServiceError::NotFound, StatusCode::NOT_FOUND),
+            (ServiceError::InvalidSource, StatusCode::FORBIDDEN),
+            (ServiceError::InvalidTorrent, StatusCode::BAD_REQUEST),
+            (ServiceError::UnsafePath, StatusCode::BAD_REQUEST),
+            (ServiceError::MissingVideo, StatusCode::NOT_FOUND),
+            (
+                ServiceError::InvalidRange { len: 9 },
+                StatusCode::RANGE_NOT_SATISFIABLE,
+            ),
+            (ServiceError::Paused, StatusCode::CONFLICT),
+            (ServiceError::Busy, StatusCode::CONFLICT),
+            (ServiceError::EvictBusy, StatusCode::CONFLICT),
+            (ServiceError::Stopped, StatusCode::CONFLICT),
+            (ServiceError::MetadataTimeout, StatusCode::GATEWAY_TIMEOUT),
+            (ServiceError::CacheFull, StatusCode::INSUFFICIENT_STORAGE),
+            (ServiceError::NoDisk, StatusCode::INSUFFICIENT_STORAGE),
+            (ServiceError::ForeignTorrent, StatusCode::BAD_GATEWAY),
+            (
+                ServiceError::Backend("backend down".into()),
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                ServiceError::Addon("addon down".into()),
+                StatusCode::BAD_GATEWAY,
+            ),
+        ];
+        for (error, status) in rows {
+            assert_eq!(error_parts(&error).0, status, "{error}");
+        }
+        assert_eq!(error_parts(&ServiceError::Backend("boom".into())).1, "boom");
+        assert_eq!(error_parts(&ServiceError::NotFound).1, "notFound");
+    }
+
+    #[tokio::test]
+    async fn invalid_range_response_carries_length() {
+        let response = error_response(ServiceError::InvalidRange { len: 1234 }, false);
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            response.headers().get(CONTENT_RANGE).unwrap(),
+            "bytes */1234"
+        );
+        assert_eq!(response.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value, serde_json::json!({ "error": "Invalid byte range." }));
+    }
+
+    #[test]
+    fn request_target_matches_node_url_normalisation() {
+        let base = "http://127.0.0.1:7810";
+        let rows = [
+            ("/token/manifest.json", "/token/manifest.json"),
+            ("/token/./manifest.json", "/token/manifest.json"),
+            ("/token/x/../manifest.json", "/token/manifest.json"),
+            ("/token/%2e/manifest.json", "/token/manifest.json"),
+            ("/token/%2e%2e/manifest.json", "/manifest.json"),
+            ("/token\\x\\manifest.json", "/token/x/manifest.json"),
+            ("/token//manifest.json", "/token//manifest.json"),
+            ("/token/manifest.json?x=1", "/token/manifest.json"),
+        ];
+        for (target, expected) in rows {
+            assert_eq!(
+                normalize_target(base, target).unwrap().path(),
+                expected,
+                "{target}"
+            );
+        }
+        let authority = normalize_target(base, "//example.com/token/manifest.json").unwrap();
+        assert_eq!(authority.host_str(), Some("example.com"));
+        assert_eq!(authority.path(), "/token/manifest.json");
+        assert!(normalize_target(base, "//[").is_err());
+    }
+
+    #[test]
+    fn stream_percent_decoding_table() {
+        let rows = [
+            ("movie", Some("movie")),
+            ("mo%76ie", Some("movie")),
+            ("a+b", Some("a+b")),
+            ("%2e", Some(".")),
+            ("%00", Some("\0")),
+            ("%zz", None),
+            ("%7", None),
+            ("%ff", None),
+            ("%e0%a4", None),
+        ];
+        for (raw, expected) in rows {
+            assert_eq!(percent_decode(raw).as_deref(), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn origin_headers_join_table() {
+        let base = "http://127.0.0.1:7810";
+        let case = |values: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(ORIGIN, HeaderValue::from_str(value).unwrap());
+            }
+            origin_allowed(&headers, base)
+        };
+        assert!(case(&[]));
+        assert!(case(&[""]));
+        assert!(case(&["http://127.0.0.1:7810"]));
+        assert!(!case(&["http://evil.example"]));
+        assert!(!case(&["http://127.0.0.1:7810", "http://evil.example"]));
+        assert!(!case(&["http://127.0.0.1:7810", "http://127.0.0.1:7810"]));
+        assert!(!case(&["", ""]));
+    }
+
+    #[test]
+    fn torrent_path_requires_lowercase_hex() {
+        assert!(TorrentPath::parse("0123456789abcdef0123456789abcdef01234567").is_ok());
+        assert!(matches!(
+            TorrentPath::parse("0123456789ABCDEF0123456789abcdef01234567"),
+            Err(ServiceError::InvalidTorrent)
+        ));
+        assert!(matches!(
+            TorrentPath::parse("0123456789abcdef0123456789abcdef0123456"),
+            Err(ServiceError::InvalidTorrent)
+        ));
+        assert!(matches!(
+            TorrentPath::parse("zz23456789abcdef0123456789abcdef01234567"),
+            Err(ServiceError::InvalidTorrent)
+        ));
+    }
+
+    #[test]
+    fn range_header_joins_duplicate_values() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(RangeHeader::from_headers(&headers).0, None);
+        headers.append(RANGE, HeaderValue::from_static("bytes=0-1"));
+        assert_eq!(
+            RangeHeader::from_headers(&headers).0.as_deref(),
+            Some("bytes=0-1")
+        );
+        headers.append(RANGE, HeaderValue::from_static("bytes=2-3"));
+        assert_eq!(
+            RangeHeader::from_headers(&headers).0.as_deref(),
+            Some("bytes=0-1, bytes=2-3")
+        );
     }
 }

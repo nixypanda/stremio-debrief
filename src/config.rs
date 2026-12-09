@@ -10,7 +10,7 @@ use url::Url;
 use crate::core::cache::{ByteSize, CacheLimits, CacheLimitsError};
 use crate::core::prefetch::{Ahead, PrefetchConfig};
 use crate::core::stremio::{
-    AddonManifest, ManifestUrl, PlayKey, ResourceScope, StreamAddonUrl, StremioType,
+    AddonFlavor, AddonManifest, ManifestUrl, PlayKey, ResourceScope, StreamAddonUrl, StremioType,
 };
 use crate::core::torrent::Tracker;
 
@@ -582,6 +582,15 @@ fn addon_source(
         "Torrent".to_string()
     };
     source.manifest = AddonManifest { name, ..manifest };
+    if let AddonFlavor::Torrentio { stripped } = &source.flavor
+        && !stripped.is_empty()
+    {
+        tracing::warn!(
+            source = %source.manifest.name,
+            keys = ?stripped,
+            "debrid options removed from Torrentio URL"
+        );
+    }
     Some(source)
 }
 
