@@ -623,7 +623,6 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
 }
 
 #[test]
-#[ignore = "BUG: stripping debrid keys from a Torrentio URL logs no warning"]
 fn p25_torrentio_stripping_warns() {
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let capture = Capture(buffer.clone());
