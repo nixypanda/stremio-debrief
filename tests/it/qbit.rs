@@ -492,7 +492,51 @@ async fn qbit_select_sends_one_prio_request() {
     assert_eq!(prios.len(), 1);
     let fields = form_fields(&prios[0]);
     assert_eq!(fields["id"], "0|1");
-    assert_eq!(fields["priority"], "7");
+    assert_eq!(fields["priority"], "1");
+}
+
+#[tokio::test]
+async fn qbit_select_never_uses_max_priority() {
+    let webui = QbitWebUi::start().await;
+    let hash = hash();
+    webui.route(
+        "/api/v2/torrents/info",
+        vec![Reply::json(json!([ours_entry(hash)]))],
+    );
+    webui.route(
+        "/api/v2/torrents/files",
+        vec![Reply::json(json!([
+            { "index": 0, "size": 10, "progress": 0.0, "priority": 0 },
+            { "index": 1, "size": 10, "progress": 0.0, "priority": 1 },
+            { "index": 2, "size": 10, "progress": 0.0, "priority": 7 }
+        ]))],
+    );
+    webui.route("/api/v2/torrents/filePrio", vec![Reply::empty()]);
+    webui.route("/api/v2/torrents/start", vec![Reply::empty()]);
+    let backend = qbit_backend(&webui);
+    let files = [FileIdx::new(0), FileIdx::new(1), FileIdx::new(2)];
+    backend
+        .select(&BackendRef::new(hash), &files)
+        .await
+        .unwrap();
+    let prios: Vec<RecordedRequest> = webui
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/api/v2/torrents/filePrio")
+        .collect();
+    assert!(!prios.is_empty());
+    let mut legacy_rewritten = false;
+    for request in &prios {
+        let fields = form_fields(request);
+        assert_eq!(fields["priority"], "1");
+        legacy_rewritten |= fields["id"].split('|').any(|id| id == "2");
+    }
+    assert!(legacy_rewritten);
+    assert!(
+        prios
+            .iter()
+            .all(|request| form_fields(request)["priority"] != "7")
+    );
 }
 
 #[tokio::test]
@@ -503,13 +547,13 @@ async fn qbit_select_widens_table() {
         "/api/v2/torrents/files",
         vec![
             Reply::json(json!([
-                { "index": 0, "size": 10, "progress": 0.0, "priority": 7 },
+                { "index": 0, "size": 10, "progress": 0.0, "priority": 1 },
                 { "index": 1, "size": 10, "progress": 0.0, "priority": 1 },
-                { "index": 2, "size": 10, "progress": 0.0, "priority": 0 }
+                { "index": 2, "size": 10, "progress": 0.0, "priority": 1 }
             ])),
             Reply::json(json!([
-                { "index": 0, "size": 10, "progress": 0.0, "priority": 7 },
-                { "index": 1, "size": 10, "progress": 0.0, "priority": 7 },
+                { "index": 0, "size": 10, "progress": 0.0, "priority": 1 },
+                { "index": 1, "size": 10, "progress": 0.0, "priority": 1 },
                 { "index": 2, "size": 10, "progress": 0.0, "priority": 0 }
             ])),
         ],
@@ -540,26 +584,41 @@ async fn qbit_select_widens_table() {
         .select(&r, &[FileIdx::new(0), FileIdx::new(1)])
         .await
         .unwrap();
+    let skips: Vec<RecordedRequest> = webui
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/api/v2/torrents/filePrio")
+        .collect();
+    assert_eq!(skips.len(), 1);
+    let fields = form_fields(&skips[0]);
+    assert_eq!(fields["id"], "2");
+    assert_eq!(fields["priority"], "0");
+
     webui.route("/api/v2/torrents/info", vec![flags(true)]);
     backend.select(&r, &[FileIdx::new(2)]).await.unwrap();
-
-    let mut model: HashMap<u32, u32> = HashMap::from([(0, 7), (1, 1), (2, 0)]);
-    for request in webui
+    let widens: Vec<RecordedRequest> = webui
         .requests()
-        .iter()
+        .into_iter()
         .filter(|request| request.path == "/api/v2/torrents/filePrio")
-    {
+        .skip(1)
+        .collect();
+    assert_eq!(widens.len(), 1);
+    let fields = form_fields(&widens[0]);
+    assert_eq!(fields["id"], "2");
+    assert_eq!(fields["priority"], "1");
+    let mut model: HashMap<u32, u32> = HashMap::from([(0, 1), (1, 1), (2, 0)]);
+    for request in &widens {
         let fields = form_fields(request);
         for id in fields["id"].split('|') {
             let id: u32 = id.parse().unwrap();
             let priority: u32 = fields["priority"].parse().unwrap();
-            if model[&id] == 7 {
-                assert_eq!(priority, 7, "a selected file was lowered");
+            if model[&id] != 0 {
+                assert_ne!(priority, 0, "a selected file was lowered");
             }
             model.insert(id, priority);
         }
     }
-    assert_eq!(model, HashMap::from([(0, 7), (1, 7), (2, 7)]));
+    assert_eq!(model, HashMap::from([(0, 1), (1, 1), (2, 1)]));
 
     let toggles: Vec<RecordedRequest> = webui
         .requests()

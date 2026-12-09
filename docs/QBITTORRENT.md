@@ -95,7 +95,7 @@ called out in place.
 |---|---|---|
 | `ensure(t, src)` | `GET /torrents/info?hashes=<h>`. If absent: `POST /torrents/add` (multipart) with `urls=<magnet>` or `torrents=<file bytes>`, `savepath`, `category=stremio-debrief`, `tags=stremio-debrief`, `autoTMM=false`, `contentLayout=Original`, `sequentialDownload=true`, `firstLastPiecePrio=true`, and **`stopped=false` + `stopCondition=MetadataReceived` for a magnet, `stopped=true` for a `.torrent` upload**. Then `POST /torrents/addTrackers` with any trackers and web seeds not already present (`/torrents/addWebSeeds` if available) | Idempotent. Check the hash first and refuse a foreign category (§1.6). Success is `200` with `{"added_torrent_ids":[...],"failure_count":0,"pending_count":0,"success_count":1}`; a duplicate is `409 Conflict`; invalid `.torrent` bytes are `415` with `Error: '<name>' is not a valid torrent file.`; no `urls`/`torrents` field is `400`. The 5.x add flag is `stopped`; `paused=true` is silently ignored in 5.3.1. The magnet is built from `TorrentRef` (`xt`, `tr`, `ws`). `private` torrents get no extra trackers (Node parity). Default trackers from config are added for non-private torrents. `addTrackers` takes newline-separated URLs; `addWebSeeds` takes `|`-separated URLs (a newline answers `400`, verified live). |
 | `metadata(r)` | `GET /torrents/files?hash=<h>` and `GET /torrents/properties?hash=<h>` (`piece_size`) | The parameter is `hash` (singular): `hashes` answers `400 Missing required parameters: hash`. For a known hash without metadata, `/files` is `200 []` and `properties` has `piece_size=-1`, `has_metadata=false`; `404 Not Found` means the hash is unknown. Build `TorrentLayout` from files in `index` order (`name` is the torrent-relative path *including the root folder* for multi-file torrents, `size` is per file). Offsets are computed by `TorrentLayout::new`, not trusted from the API. Any `RelPath` parse failure → `unsafePath`. |
-| `select(r, files)` | `POST /torrents/filePrio` with `id=<requested files joined by \|>`, `priority=7`, and `id=<unrequested files at an intermediate priority (1–6)>`, `priority=0` (pipe-separated); a file already at `7` is never lowered, so selection only widens; make sure sequential download and first/last-piece priority are on (`/torrents/info` exposes `seq_dl` and `f_l_piece_prio`; flip with `POST /torrents/toggleSequentialDownload` and `POST /torrents/toggleFirstLastPiecePrio`, **`hashes` in the POST form body**: a query-only parameter answers `400`); then `POST /torrents/start?hashes=<h>`; if the torrent is `queued*` afterwards, `POST /torrents/setForceStart` (`hashes`, `value=true`) | Priority values: `0` skip, `1` normal, `7` maximum. The pipe separator works (`id=0\|2`). Only the `toggle*` endpoints exist; `setSequentialDownload` and `setFirstLastPiecePrio` are 404 in 5.3.1, so read the flags first. Selecting a file that is already selected is a no-op. A file that was selected stays selected: only ever widen the set (Node never deselects a playing file); `deselect` is the explicit way to lower a priority. With `max_active_downloads=1` and a busy slot the torrent sits in `queuedDL` until force-started (verified live). |
+| `select(r, files)` | `POST /torrents/filePrio` with `id=<requested files joined by \|>`, `priority=1`; when the torrent is `fresh` (no file of the torrent has priority `0`), also `id=<unrequested files>`, `priority=0` (pipe-separated); when not fresh, no file is zeroed; requested files not at `1` are set to `1` (this lifts `0` to `1` and rewrites an older state's `7` to `1`), and a selected file is never lowered to `0` by `select` (only `deselect` does that); make sure sequential download and first/last-piece priority are on (`/torrents/info` exposes `seq_dl` and `f_l_piece_prio`; flip with `POST /torrents/toggleSequentialDownload` and `POST /torrents/toggleFirstLastPiecePrio`, **`hashes` in the POST form body**: a query-only parameter answers `400`); then `POST /torrents/start?hashes=<h>`; if the torrent is `queued*` afterwards, `POST /torrents/setForceStart` (`hashes`, `value=true`) | Priority values: `0` skip, `1` normal (our selected priority), `6` high and `7` maximum (never set by us; `7` bypasses libtorrent's sequential order, `6` behaved like `1` in our tests but is unused). A new torrent has every file at `1`, so priority no longer marks selection; `fresh` (no file at priority `0`) does. If several files are selected while fresh and none is zeroed (e.g. every file is selected), a later `select` of a subset sees a fresh torrent and zeroes the rest. The pipe separator works (`id=0\|2`). Only the `toggle*` endpoints exist; `setSequentialDownload` and `setFirstLastPiecePrio` are 404 in 5.3.1, so read the flags first. Selecting a file that is already selected is a no-op. `deselect` is the explicit way to lower a priority; `select` zeroes only unrequested files of a fresh torrent (the edge case above). With `max_active_downloads=1` and a busy slot the torrent sits in `queuedDL` until force-started (verified live). |
 | `availability(r, f)` | `GET /torrents/pieceStates?hash=<h>` (array: 0 missing, 1 downloading, 2 have) | All three values were observed. The array is `[]` before metadata and can be `[]` for a stopped torrent: treat empty as unknown, not as "no pieces". `have = (state == 2)`. Build the `PieceMap` with `f.pieces`. If `/torrents/files` reports `progress == 1` for the file, return `Complete` and skip the piece call. |
 | `locate(r, f)` | — | `LocalPath(cacheDir/hash/f.path)`. Re-check `realpath` containment before opening. |
 | `status()` | `GET /torrents/info?category=stremio-debrief&includeFiles=true` | The category filter works (exact match) and the result is filtered again client-side. `includeFiles=true` adds a `files` array to each entry (same shape as `/torrents/files`; verified live), so no per-torrent request is needed. Fields present: `state`, `seq_dl`, `f_l_piece_prio`, `num_seeds`, `num_leechs`, `num_complete`, `num_incomplete`, `dlspeed`, `category`, `tags`, `auto_tmm`, `content_path`, `save_path`, `download_path`, `has_metadata`, `piece_size`, `pieces_num`, `progress`, `amount_left`, `ratio_limit`, `max_ratio`, `share_limit_action`. `peers = num_seeds + num_leechs` (connected peers; the `num_complete`/`num_incomplete` pair is the swarm count), `speed = dlspeed`, `stopped` from `state` (`stoppedDL`/`stoppedUP`, or `pausedDL`/`pausedUP` on 4.x). Note that torrent-level `progress` counts only *selected* files; it can be 1 while an unselected file is absent. A file's `selected` is `priority != 0` (priority 1 counts). |
@@ -170,6 +170,46 @@ out, and `GET /torrents/webseeds` returns `[{"url": ...}]`.
   progress.
 - **Upload limits and connection caps** belong to qBittorrent's own settings.
   The Node `maxConns`/`uploadLimit` knobs are not ported.
+
+### Streaming order is best-effort
+
+In-order download is best-effort, not guaranteed. Live tests (qBittorrent
+5.3.1, self-generated Creative Commons torrents) showed the difference between
+priorities: the same torrent at priority 7 had a contiguous downloaded prefix
+of 0 pieces after 66% of the file; at default/normal priority and at priority
+6, the prefix grew from piece 0, with the in-flight piece at the frontier.
+Before the fix, Stremio stayed on "loading" until most of the file had been
+cached. The qBittorrent core is the same in the GUI and `qbittorrent-nox`
+builds, so this is not a nox issue.
+
+In libtorrent's piece picker (`src/piece_picker.cpp`, `pick_pieces`, read in
+libtorrent 2.0.15; the live tests ran on libtorrent 2.1.3 and showed the same
+behaviour), when
+`sequential_download` is set, priority-7 pieces are picked first from the
+priority bucket, which `update_pieces()` shuffles randomly; the sequential
+cursor loop explicitly skips priority-7 pieces. A file at priority 7
+(qBittorrent "Maximum") is therefore not downloaded in order even with
+`sequentialDownload=true`
+([qBittorrent #6532](https://github.com/qbittorrent/qBittorrent/issues/6532),
+[#17131](https://github.com/qbittorrent/qBittorrent/issues/17131),
+[#19911](https://github.com/qbittorrent/qBittorrent/issues/19911), confirmed
+and still reported on 5.3.0,
+[#23929](https://github.com/qbittorrent/qBittorrent/issues/23929);
+[libtorrent #4408](https://github.com/arvidn/libtorrent/issues/4408),
+[#7493](https://github.com/arvidn/libtorrent/issues/7493), where the
+maintainer says sequential mode is best-effort and not ideal for streaming).
+
+The fix is selected files at normal priority `1`, plus
+`sequentialDownload=true` and `firstLastPiecePrio=true`. `firstLastPiecePrio`
+promotes only the first and last 1% of each file to 7, which is fine, and
+stays on.
+
+What remains: a slow peer that holds the head piece can still stall the start.
+The Web API does not expose `set_piece_deadline` (time-critical pieces),
+piece-level priorities, `whole_pieces_threshold`, `request_queue_time` or
+`prioritize_partial_pieces`. `request_queue_size` (libtorrent
+`max_out_request_queue`) is settable through `/app/setPreferences`, but we do
+not change it.
 
 ## 5. Testing the adapter
 

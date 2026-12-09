@@ -10,6 +10,7 @@ Decisions needed from the owner: (1) licence of this repository (the copied fron
 ## Known issues
 
 - `tests/it/qbit.rs::l3_qbit_round_trip` failed once in a full `--ignored` run under heavy parallel load and passed in 13 later attempts (12 under artificial load). Root cause not found; see docs/L3-FLAKE.md. Unverified candidate changes (port allocator, startup retry, longer phase deadlines, polling after add) are on the local branch `flaky-l3` and were not merged. Investigation paused by the owner.
+- Head-of-file pieces could arrive late or scattered because `select` used file priority 7, which bypasses libtorrent's sequential order; fixed by selecting files at normal priority. Residual limitation: sequential mode is best-effort on slow swarms, and the qBittorrent Web API exposes no piece deadlines. Live verification results are recorded in the orchestrator's session; the L3 flake note above is unrelated.
 
 ## Comment ledger (quota 10; ARCHITECTURE §1.5)
 

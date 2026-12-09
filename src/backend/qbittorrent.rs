@@ -21,6 +21,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+const SELECTED_PRIORITY: u32 = 1;
+const LEGACY_MAX_PRIORITY: u32 = 7;
 
 pub struct QbitBackend {
     client: Client,
@@ -540,20 +542,23 @@ impl DownloadBackend for QbitBackend {
         self.require_ours(hash).await?;
         let priorities = self.priorities(hash).await?;
         let requested: BTreeSet<u32> = files.iter().map(|file| file.get()).collect();
-        let skip: Vec<u32> = priorities
-            .iter()
-            .filter(|(index, priority)| {
-                *priority != 0 && *priority != 7 && !requested.contains(index)
-            })
-            .map(|(index, _)| *index)
-            .collect();
-        self.set_priorities(hash, &skip, 0).await?;
+        let fresh = priorities.iter().all(|(_, priority)| *priority != 0);
+        if fresh {
+            let skip: Vec<u32> = priorities
+                .iter()
+                .filter(|(index, priority)| {
+                    *priority != 0 && *priority != LEGACY_MAX_PRIORITY && !requested.contains(index)
+                })
+                .map(|(index, _)| *index)
+                .collect();
+            self.set_priorities(hash, &skip, 0).await?;
+        }
         let widen: Vec<u32> = priorities
             .iter()
-            .filter(|(index, priority)| requested.contains(index) && *priority != 7)
+            .filter(|(index, priority)| requested.contains(index) && *priority != SELECTED_PRIORITY)
             .map(|(index, _)| *index)
             .collect();
-        self.set_priorities(hash, &widen, 7).await?;
+        self.set_priorities(hash, &widen, SELECTED_PRIORITY).await?;
         self.sequential(hash).await?;
         self.start(hash).await
     }
