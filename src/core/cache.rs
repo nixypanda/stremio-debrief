@@ -59,6 +59,7 @@ pub struct CachedFile {
     pub origin: Origin,
     pub intent: Intent,
     pub last_access: Timestamp,
+    pub added_at: Timestamp,
     pub progress: FileProgress,
     pub paused_downloaded: ByteSize,
 }
@@ -204,7 +205,10 @@ impl TorrentEntry {
         }
     }
 
-    pub fn upsert_file(mut self, f: CachedFile) -> Self {
+    pub fn upsert_file(mut self, mut f: CachedFile) -> Self {
+        if let Some(existing) = self.files.get(&f.idx) {
+            f.added_at = existing.added_at;
+        }
         self.files.insert(f.idx, f);
         self
     }
@@ -309,6 +313,22 @@ pub struct Protected {
 }
 
 impl Protected {
+    pub fn empty() -> Self {
+        Self {
+            kind: StremioType::parse("other").expect("literal stremio type is valid"),
+            ids: HashSet::new(),
+        }
+    }
+
+    pub fn from_cursor(cursor: &PlaybackCursor, window: &[ContentId]) -> Self {
+        let mut ids: HashSet<ContentId> = window.iter().cloned().collect();
+        ids.insert(ContentId::Episode(cursor.episode.clone()));
+        Self {
+            kind: cursor.kind.clone(),
+            ids,
+        }
+    }
+
     fn matches(&self, origin: &Origin) -> bool {
         origin.content.kind == self.kind && self.ids.contains(&origin.content.id)
     }
@@ -872,6 +892,7 @@ mod tests {
             origin: origin("series", "tt1:1:1"),
             intent: Intent::Playback,
             last_access: ts(10),
+            added_at: ts(0),
             progress: COMPLETE,
             paused_downloaded: ByteSize::new(0),
         })

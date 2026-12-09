@@ -20,6 +20,16 @@ pub struct Capabilities {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BackendRef(String);
 
+impl BackendRef {
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Locator {
     LocalPath(PathBuf),
@@ -41,12 +51,20 @@ pub struct BackendFileStatus {
     pub downloaded: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TorrentPhase {
+    Metadata,
+    Verifying,
+    Ready,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackendTorrentStatus {
     pub hash: InfoHash,
     pub peers: u32,
     pub speed: u64,
     pub stopped: bool,
+    pub phase: TorrentPhase,
     pub files: Vec<BackendFileStatus>,
 }
 
@@ -67,6 +85,12 @@ pub trait DownloadBackend: Send + Sync + 'static {
     fn export(&self, r: &BackendRef) -> impl Future<Output = Result<Vec<u8>, BackendError>> + Send;
 
     fn select(
+        &self,
+        r: &BackendRef,
+        files: &[FileIdx],
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn deselect(
         &self,
         r: &BackendRef,
         files: &[FileIdx],
@@ -135,6 +159,12 @@ impl DownloadBackend for AnyBackend {
     async fn select(&self, r: &BackendRef, files: &[FileIdx]) -> Result<(), BackendError> {
         match self {
             Self::QBittorrent(backend) => backend.select(r, files).await,
+        }
+    }
+
+    async fn deselect(&self, r: &BackendRef, files: &[FileIdx]) -> Result<(), BackendError> {
+        match self {
+            Self::QBittorrent(backend) => backend.deselect(r, files).await,
         }
     }
 

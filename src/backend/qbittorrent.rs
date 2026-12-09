@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use url::Url;
 
 use crate::backend::{
@@ -12,6 +14,7 @@ pub struct QbitBackend {
     username: Option<String>,
     password: String,
     category: String,
+    cache_dir: PathBuf,
 }
 
 impl QbitBackend {
@@ -20,6 +23,7 @@ impl QbitBackend {
         username: Option<String>,
         password: String,
         category: Option<String>,
+        cache_dir: PathBuf,
     ) -> Self {
         Self {
             client: reqwest::Client::new(),
@@ -27,6 +31,7 @@ impl QbitBackend {
             username,
             password,
             category: category.unwrap_or_else(|| String::from("stremio-debrief")),
+            cache_dir,
         }
     }
 }
@@ -49,6 +54,10 @@ impl DownloadBackend for QbitBackend {
     }
 
     async fn select(&self, r: &BackendRef, files: &[FileIdx]) -> Result<(), BackendError> {
+        todo!()
+    }
+
+    async fn deselect(&self, r: &BackendRef, files: &[FileIdx]) -> Result<(), BackendError> {
         todo!()
     }
 

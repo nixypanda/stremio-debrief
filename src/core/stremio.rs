@@ -411,10 +411,18 @@ pub struct StreamExtras {
     pub trackers: Vec<Tracker>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RawFileIdx {
+    #[default]
+    Absent,
+    Number(i64),
+    Invalid,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RawStreamFields {
     pub info_hash: Option<String>,
-    pub file_idx: Option<i64>,
+    pub file_idx: RawFileIdx,
     pub url: Option<String>,
     pub torrent_url: Option<String>,
     pub sources: Vec<String>,
@@ -449,11 +457,12 @@ fn source_trackers(sources: &[String]) -> Vec<Tracker> {
 
 pub fn classify(raw: &RawStreamFields) -> StreamTarget {
     let choice = match raw.file_idx {
-        Some(idx) => match u32::try_from(idx) {
+        RawFileIdx::Invalid => return StreamTarget::Unsupported,
+        RawFileIdx::Absent => FileChoice::LargestVideo,
+        RawFileIdx::Number(idx) => match u32::try_from(idx) {
             Ok(idx) => FileChoice::Exact(FileIdx::new(idx)),
             Err(_) => return StreamTarget::Unsupported,
         },
-        None => FileChoice::LargestVideo,
     };
     let mut trackers = source_trackers(&raw.sources);
     if let Some(infohash) = raw.info_hash.as_deref()
@@ -1280,10 +1289,12 @@ mod tests {
     fn s_classify_table() {
         let h = hash(H);
         let cases: Vec<(&str, RawStreamFields, StreamTarget)> = vec![
-            ("CL1", with(|r| { r.file_idx = Some(-1); r.info_hash = Some(H.into()); }), StreamTarget::Unsupported),
-            ("CL2", with(|r| { r.file_idx = Some(-1); r.url = Some(magnet(H, &[], &[], None)); }), StreamTarget::Unsupported),
+            ("CL1", with(|r| { r.file_idx = RawFileIdx::Number(-1); r.info_hash = Some(H.into()); }), StreamTarget::Unsupported),
+            ("CL2", with(|r| { r.file_idx = RawFileIdx::Number(-1); r.url = Some(magnet(H, &[], &[], None)); }), StreamTarget::Unsupported),
+            ("CL1b", with(|r| { r.file_idx = RawFileIdx::Invalid; r.info_hash = Some(H.into()); }), StreamTarget::Unsupported),
+            ("CL2b", with(|r| { r.file_idx = RawFileIdx::Invalid; r.url = Some(magnet(H, &[], &[], None)); }), StreamTarget::Unsupported),
             ("CL3", with(|r| r.info_hash = Some(H.into())), torrent(h, FileChoice::LargestVideo, &[], &[], false, None)),
-            ("CL4", with(|r| { r.info_hash = Some(H.to_uppercase()); r.file_idx = Some(0); r.filename = Some("f.mkv".into()); }), torrent(h, FileChoice::Exact(FileIdx::new(0)), &[], &[], false, Some("f.mkv"))),
+            ("CL4", with(|r| { r.info_hash = Some(H.to_uppercase()); r.file_idx = RawFileIdx::Number(0); r.filename = Some("f.mkv".into()); }), torrent(h, FileChoice::Exact(FileIdx::new(0)), &[], &[], false, Some("f.mkv"))),
             ("CL5", with(|r| r.info_hash = Some(HB.into())), torrent(h, FileChoice::LargestVideo, &[], &[], false, None)),
             ("CL6", with(|r| { r.info_hash = Some("g".repeat(40)); r.url = Some(magnet(H, &[], &[], None)); }), torrent(h, FileChoice::LargestVideo, &[], &[], false, None)),
             ("CL7", with(|r| { r.info_hash = Some(H.into()); r.url = Some(magnet(F, &["http://x/a"], &[], None)); }), torrent(h, FileChoice::LargestVideo, &[], &[], false, None)),
@@ -1299,8 +1310,8 @@ mod tests {
             ("CL17", with(|r| r.torrent_url = Some("ftp://x/a.torrent".into())), StreamTarget::Unsupported),
             ("CL18", with(|r| { r.torrent_url = Some("https://x/a.torrent".into()); r.url = Some("https://x/b.torrent".into()); }), file("https://x/a.torrent", FileChoice::LargestVideo, &[], None, &[])),
             ("CL19", RawStreamFields::default(), StreamTarget::Unsupported),
-            ("CL20", with(|r| { r.file_idx = Some(2); r.info_hash = Some(H.into()); }), torrent(h, FileChoice::Exact(FileIdx::new(2)), &[], &[], false, None)),
-            ("CL22", with(|r| { r.file_idx = Some(4294967296); r.info_hash = Some(H.into()); }), StreamTarget::Unsupported),
+            ("CL20", with(|r| { r.file_idx = RawFileIdx::Number(2); r.info_hash = Some(H.into()); }), torrent(h, FileChoice::Exact(FileIdx::new(2)), &[], &[], false, None)),
+            ("CL22", with(|r| { r.file_idx = RawFileIdx::Number(4294967296); r.info_hash = Some(H.into()); }), StreamTarget::Unsupported),
             ("CL23", with(|r| { r.info_hash = Some(H.into()); r.sources = vec!["dht:x".into(), "tracker:http://t/1".into()]; }), torrent(h, FileChoice::LargestVideo, &["http://t/1"], &[], false, None)),
             ("CL24", with(|r| { r.sources = vec!["tracker:http://t/1".into(), "tracker:http://t/1".into()]; r.url = Some(magnet(H, &[], &[], None)); }), torrent(h, FileChoice::LargestVideo, &["http://t/1"], &[], false, None)),
             ("CL25", with(|r| { r.sources = vec!["tracker:udp://t:80".into()]; r.url = Some(magnet(H, &["udp://t:80"], &[], None)); }), torrent(h, FileChoice::LargestVideo, &["udp://t:80"], &[], false, None)),

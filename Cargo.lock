@@ -2355,6 +2355,7 @@ dependencies = [
  "clap",
  "data-encoding",
  "hmac",
+ "http-body",
  "proptest",
  "reqwest",
  "rustix",

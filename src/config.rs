@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -56,7 +56,7 @@ pub struct RawBackend {
     pub extra: HashMap<String, serde_json::Value>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     listen: Listen,
     base_url: BaseUrl,
@@ -78,7 +78,7 @@ pub struct Config {
 
 impl Config {
     pub fn listen(&self) -> Listen {
-        self.listen
+        self.listen.clone()
     }
 
     pub fn base_url(&self) -> &BaseUrl {
@@ -142,9 +142,9 @@ impl Config {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listen {
-    pub host: IpAddr,
+    pub host: String,
     pub port: u16,
 }
 
@@ -157,14 +157,40 @@ impl BaseUrl {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Token(String);
 
 impl Token {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub fn matches(&self, candidate: &str) -> bool {
         let expected = self.0.as_bytes();
         let actual = candidate.as_bytes();
         expected.len() == actual.len() && bool::from(expected.ct_eq(actual))
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(..)")
+    }
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("listen", &self.listen)
+            .field("limits", &self.limits)
+            .field("prefetch", &self.prefetch)
+            .field("sources", &self.sources.len())
+            .field("default_trackers", &self.default_trackers)
+            .field("metadata_timeout", &self.metadata_timeout)
+            .field("idle_release", &self.idle_release)
+            .field("maintenance_interval", &self.maintenance_interval)
+            .field("addon_refresh", &self.addon_refresh)
+            .finish_non_exhaustive()
     }
 }
 
@@ -173,7 +199,7 @@ pub enum BackendConfig {
     QBittorrent {
         url: Url,
         username: Option<String>,
-        password_file: PathBuf,
+        password_file: Option<PathBuf>,
         category: Option<String>,
     },
 }

@@ -638,7 +638,7 @@ mod tests {
 
     #[rustfmt::skip]
     fn f(idx: u32, id: &str) -> F {
-        F(CachedFile { idx: FileIdx::new(idx), path: RelPath::parse(&format!("file{idx}.mp4")).expect("path"), len: ByteLen::new(1024).expect("non-zero length"), media: MediaType::from_path(Path::new("file.mp4")), origin: origin("series", id, "S1"), intent: Intent::Prefetch { parent: ep("tt1:1:1") }, last_access: ts(0), progress: D, paused_downloaded: ByteSize::new(0) })
+        F(CachedFile { idx: FileIdx::new(idx), path: RelPath::parse(&format!("file{idx}.mp4")).expect("path"), len: ByteLen::new(1024).expect("non-zero length"), media: MediaType::from_path(Path::new("file.mp4")), origin: origin("series", id, "S1"), intent: Intent::Prefetch { parent: ep("tt1:1:1") }, last_access: ts(0), added_at: ts(0), progress: D, paused_downloaded: ByteSize::new(0) })
     }
 
     impl F {

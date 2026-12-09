@@ -1,8 +1,11 @@
+mod addons;
 mod admin;
+mod backend;
 mod cache;
 mod parity;
 mod playback;
 mod prefetch;
+mod qbit;
 mod restart;
 mod streams;
 mod support;

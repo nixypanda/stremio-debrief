@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use url::Url;
 
-use crate::core::prefetch::MetaVideo;
+use crate::core::prefetch::Meta;
 use crate::core::stremio::{
     AddonManifest, ContentRef, ManifestUrl, SourceId, StreamAddonUrl, StreamCandidate,
     StreamExtras, StremioType,
@@ -39,7 +39,7 @@ impl Addons {
         source: &ManifestUrl,
         kind: &StremioType,
         id: &str,
-    ) -> Result<Vec<MetaVideo>, AddonError> {
+    ) -> Result<Meta, AddonError> {
         todo!()
     }
 

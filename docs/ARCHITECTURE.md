@@ -105,8 +105,9 @@ Expected size: about 2.5–3.5k lines of Rust excluding tests.
 
 | Crate | Use | Notes |
 |---|---|---|
-| `tokio` (rt-multi-thread, macros, fs, time, sync, signal) | runtime | shell only |
+| `tokio` (rt-multi-thread, macros, fs, time, sync, signal, net, io-util) | runtime | shell only |
 | `axum`, `tower-http` 0.6 (cors, trace) | HTTP server | shell only |
+| `http-body` 1 | `PlayStream` implements `Body` for the streaming response | shell only; already in axum's graph (CONTEXT decision 17) |
 | `reqwest` (rustls, json, multipart, cookies, stream) | addons and qBittorrent | shell only |
 | `sqlx` 0.9.x (`runtime-tokio`, `sqlite-unbundled`, `migrate`, `macros`) | SQLite executor and migrations | `default-features = false` |
 | `sea-query` 1.x (`backend-sqlite`, `derive`, `thread-safe`) | query building | `default-features = false` |
@@ -394,8 +395,10 @@ impl PlayDescriptor {
 }
 ```
 
-`classify` drops non-string entries in `sources`/`webSeeds` and turns a
-`fileIdx` above `u32::MAX` into `Unsupported`. A missing or invalid `type`/`id`
+`RawStreamFields.file_idx` is `RawFileIdx { Absent, Number(i64), Invalid }`.
+`classify` drops non-string entries in `sources`/`webSeeds`, returns
+`Unsupported` for `Invalid` before any other branch, and turns a `Number` above
+`u32::MAX` into `Unsupported`. A missing or invalid `type`/`id`
 in a play link is `LinkError::BadTorrent`. Decoding accepts the standard
 alphabet and padding (lenient, like Node) and compares the signature as exact
 text in constant time. The URL filename helper uses the `encodeURIComponent`
@@ -424,7 +427,7 @@ pub enum FileFailure { MetadataTimeout, NoDisk, Backend(String) }
 
 pub struct CachedFile {
     pub idx: FileIdx, pub path: RelPath, pub len: ByteLen, pub media: MediaType,
-    pub origin: Origin, pub intent: Intent, pub last_access: Timestamp, pub progress: FileProgress,
+    pub origin: Origin, pub intent: Intent, pub last_access: Timestamp, pub added_at: Timestamp, pub progress: FileProgress,
     pub paused_downloaded: ByteSize,    // bytes at pause time; shown while paused and not Complete
 }
 
@@ -484,6 +487,9 @@ absent from it has no eviction grace and is never parked or failed.
 ```rust
 pub struct NonEmpty<T>(Vec<T>);
 impl<T> NonEmpty<T> { pub fn new(items: Vec<T>) -> Option<Self>; pub fn iter(&self) -> impl Iterator<Item = &T>; pub fn into_vec(self) -> Vec<T>; }
+
+pub struct Protected { pub kind: StremioType, pub ids: HashSet<ContentId> }
+impl Protected { pub fn empty() -> Self; pub fn from_cursor(cursor: &PlaybackCursor, window: &[ContentId]) -> Self; } // ids = {cursor episode} ∪ window
 
 pub enum EvictionPlan { NothingNeeded, Evict(NonEmpty<InfoHash>), Insufficient { evict: Vec<InfoHash> } }
 pub fn plan_eviction(entries: &[TorrentEntry], live: &Live, protect: &Protected, usage: DiskUsage,
@@ -604,9 +610,11 @@ every IO result is discarded if the generation moved while it was in flight
 read accessors (`listen()`, `base_url()`, `token()`, `play_key()`,
 `cache_dir()`, `state_dir()`, `limits()`, `prefetch()`, `metadata_source()`,
 `sources()`, `default_trackers()`, `metadata_timeout()`, `idle_release()`,
-`maintenance_interval()`, `addon_refresh()`, `backend()`): `Listen { host,
-port }`, `BaseUrl` (http(s), no trailing slash, `as_str()`), `Token`
-(`[A-Za-z0-9_-]{24,128}`, `matches()` in constant time), the derived
+`maintenance_interval()`, `addon_refresh()`, `backend()`): `Listen { host:
+String, port }` (Node accepts hostnames; `main` resolves it when binding),
+`BaseUrl` (http(s), no trailing slash, `as_str()`), `Token`
+(`[A-Za-z0-9_-]{24,128}`, `as_str()`, `matches()` in constant time, redacting
+`Debug`), the derived
 `PlayKey`, `CacheDir`/`StateDir`, `CacheLimits`,
 `Option<PrefetchConfig>`, `metadata_source: Option<ManifestUrl>` (paired with
 the synthetic metadata manifest from §4.3), `sources: Vec<StreamAddonUrl>`
@@ -626,17 +634,20 @@ is accepted only for the reported `sources.json.refreshSeconds`.
 ```rust
 pub struct Capabilities { pub piece_map: bool, pub local_files: bool, pub sequential: bool }
 pub struct BackendRef(String);                 // opaque (qBittorrent: lowercase info hash)
+impl BackendRef { pub fn new(raw: impl Into<String>) -> Self; pub fn as_str(&self) -> &str; }
 pub enum Locator { LocalPath(PathBuf), Http(Url), Redirect(Url) }
 pub enum Metadata { Pending, Ready(TorrentLayout) }
 pub struct BackendFileStatus { pub key: FileKey, pub done: bool, pub selected: bool, pub downloaded: u64 }
-pub struct BackendTorrentStatus { pub hash: InfoHash, pub peers: u32, pub speed: u64, pub stopped: bool, pub files: Vec<BackendFileStatus> }
+pub enum TorrentPhase { Metadata, Verifying, Ready }
+pub struct BackendTorrentStatus { pub hash: InfoHash, pub peers: u32, pub speed: u64, pub stopped: bool, pub phase: TorrentPhase, pub files: Vec<BackendFileStatus> }
 
 pub trait DownloadBackend: Send + Sync + 'static {
     fn capabilities(&self) -> Capabilities;
     fn ensure(&self, t: &TorrentRef, src: TorrentSource) -> impl Future<Output = Result<BackendRef, BackendError>> + Send; // idempotent; starts stopped until a file is selected
     fn metadata(&self, r: &BackendRef) -> impl Future<Output = Result<Metadata, BackendError>> + Send;
     fn export(&self, r: &BackendRef) -> impl Future<Output = Result<Vec<u8>, BackendError>> + Send; // current .torrent bytes, saved under stateDir/torrents/<hash>.torrent
-    fn select(&self, r: &BackendRef, files: &[FileIdx]) -> impl Future<Output = Result<(), BackendError>> + Send; // only these files; sequential; first/last piece; start
+    fn select(&self, r: &BackendRef, files: &[FileIdx]) -> impl Future<Output = Result<(), BackendError>> + Send; // widen only; sequential; first/last piece; start
+    fn deselect(&self, r: &BackendRef, files: &[FileIdx]) -> impl Future<Output = Result<(), BackendError>> + Send; // never a file with a live reader
     fn availability(&self, r: &BackendRef, f: &ChosenFile) -> impl Future<Output = Result<Availability, BackendError>> + Send;
     fn locate(&self, r: &BackendRef, f: &ChosenFile) -> impl Future<Output = Result<Locator, BackendError>> + Send;
     fn status(&self) -> impl Future<Output = Result<Vec<BackendTorrentStatus>, BackendError>> + Send; // only torrents we own
@@ -646,13 +657,17 @@ pub trait DownloadBackend: Send + Sync + 'static {
 pub enum TorrentSource { Magnet, File(Vec<u8>) }  // a downloaded .torrent is uploaded as-is
 pub enum AnyBackend { QBittorrent(QbitBackend) /* , Native(..) later */ }
 impl DownloadBackend for AnyBackend { /* every method delegates to the inner backend */ }
-impl QbitBackend { pub fn new(url: Url, username: Option<String>, password: String, category: Option<String>) -> Self; }
+impl QbitBackend { pub fn new(url: Url, username: Option<String>, password: String, category: Option<String>, cache_dir: PathBuf) -> Self; }
 ```
 
 `BackendFileStatus::selected` is what `maintain` uses to park over selected
 files only. `AnyBackend` implements the trait by delegation, so the service is
 generic over one backend type. `QbitBackend::new` takes the already-read
-password and the configured category (default `stremio-debrief`).
+password, the configured category (default `stremio-debrief`) and the cache
+directory (`savepath`, `locate` and `remove(true)` all use it).
+`BackendTorrentStatus::phase` is the qBittorrent state mapped to `Metadata`,
+`Verifying` or `Ready`; `deselect` lowers a file's priority and is never called
+for a file with a live reader.
 
 Tests use `FakeBackend` (in `tests/it/support`). It implements the trait
 over an in-memory torrent table and real files in a temp directory, and it can
@@ -677,10 +692,12 @@ exports and stores the torrent for **every** torrent, including magnets
 ### 5.4 `store.rs`
 
 Tables: `torrents(hash PK, run, peers_json)`, `files(hash FK, idx, path, len,
-media, kind, content_id, source_id, intent, prefetch_parent, last_access,
+kind, content_id, source_id, intent, prefetch_parent, last_access, added_at,
 progress, failure, paused_downloaded, PK(hash, idx))`, `playback_cursor(singleton)`.
-The store loads rows into core types via `TryFrom`, so a corrupt row is an
-error. Writes go through `Store::save_torrent(&TorrentEntry)` (replaces the
+There is no `media` column: on load it is `MediaType::from_path(&path)`. The
+listing order is `(added_at, hash, idx)` and the shell passes entries to the
+core in that order. The store loads rows into core types via `TryFrom`, so a
+corrupt row is an error. Writes go through `Store::save_torrent(&TorrentEntry)` (replaces the
 torrent row and all its file rows inside one `BEGIN IMMEDIATE` transaction) and
 `Store::delete_torrent(hash)`. Pragmas: WAL, `synchronous=NORMAL`,
 `busy_timeout=5s`, `foreign_keys=ON`.
@@ -701,11 +718,20 @@ torrent row and all its file rows inside one `BEGIN IMMEDIATE` transaction) and
   `TorrentEntry::pause`.
 - Readers are RAII guards (`ReadGuard`). Dropping one decrements the count and
   records `live_access` (backend) or `direct_access` (direct file view).
-- Order of effects for each `Action`: **persist first, then call the backend**.
-  `maintain` reconciles drift on the next tick (every 5 s).
+- Order of effects for each `Action`: **state-only actions** (`MarkComplete`,
+  `Fail`, `Demote`) persist first. **Destructive actions** (`Evict`, `DropFile`,
+  `StopAll`, `Park`, pause) call the backend first and persist the resulting
+  state. **`Ensure`/`select`** persist the intended state before starting the
+  backend. `maintain` reconciles drift on the next tick (every 5 s).
 - Background tasks: maintenance tick (5 s) and the prefetch driver (woken by
   file completion, playback changes and `RetryAt`).
 - Startup: load the store, apply `on_startup`, start the tasks.
+  `Debrief::start` uses the production `Statvfs` free-space probe;
+  `Debrief::start_with_disk(..., disk: Arc<dyn FreeSpace>)` injects another one
+  (`FreeSpace { fn free(&self, path: &Path) -> io::Result<u64> }`, `Statvfs =
+  rustix::fs::statvfs(path).f_bavail * f_bsize`). `Debrief::shutdown()` is
+  idempotent: it signals the loops, drains the spawned tasks and takes the
+  mutation lock.
 
 Use cases exposed to `http.rs`: `streams(ContentRef)`,
 `open(PlayDescriptor, Option<&str> range, Method) -> PlayResponse`, `pause`,
@@ -757,7 +783,9 @@ and the error status.
 | cache full / no disk | 507 | cacheFull / noDisk |
 | info hash already in qBittorrent outside our category | 502 | foreignTorrent (D7) |
 | backend or addon failure | 502 | backend message |
+| store or IO failure (`ServiceError::Store`/`Io`) | 500 | raw message |
 
-`BackendError` maps variant to variant into `ServiceError`: `Unavailable(msg)`
+`ServiceError::InvalidRange { len }` carries the file length for the 416
+`Content-Range`. `BackendError` maps variant to variant into `ServiceError`: `Unavailable(msg)`
 → `Backend(msg)`, `NotFound` → `NotFound`, `UnsafePath` → `UnsafePath`,
 `Stopped` → `Stopped`, `ForeignTorrent` → `ForeignTorrent`.

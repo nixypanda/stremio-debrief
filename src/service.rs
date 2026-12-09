@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::http::{HeaderMap, Method, StatusCode};
@@ -11,7 +11,21 @@ use crate::config::Config;
 use crate::core::prefetch::Prefetch;
 use crate::core::stremio::{ContentRef, Offer, PlayDescriptor, PlayKey, SourceId, StremioType};
 use crate::core::torrent::InfoHash;
-use crate::store::Store;
+use crate::store::{Store, StoreError};
+
+pub trait FreeSpace: Send + Sync + 'static {
+    fn free(&self, path: &Path) -> std::io::Result<u64>;
+}
+
+pub struct Statvfs;
+
+impl FreeSpace for Statvfs {
+    fn free(&self, path: &Path) -> std::io::Result<u64> {
+        let stat = rustix::fs::statvfs(path)
+            .map_err(|errno| std::io::Error::from_raw_os_error(errno.raw_os_error()))?;
+        Ok(stat.f_bavail.saturating_mul(stat.f_bsize))
+    }
+}
 
 pub struct Debrief<B: DownloadBackend> {
     config: Config,
@@ -48,6 +62,20 @@ impl<B: DownloadBackend> Debrief<B> {
         addons: Addons,
         backend: B,
     ) -> Result<Self, ServiceError> {
+        todo!()
+    }
+
+    pub async fn start_with_disk(
+        config: Config,
+        store: Store,
+        addons: Addons,
+        backend: B,
+        disk: Arc<dyn FreeSpace>,
+    ) -> Result<Self, ServiceError> {
+        todo!()
+    }
+
+    pub async fn shutdown(&self) {
         todo!()
     }
 
@@ -138,7 +166,7 @@ pub enum ServiceError {
     #[error("missing video")]
     MissingVideo,
     #[error("invalid range")]
-    InvalidRange,
+    InvalidRange { len: u64 },
     #[error("torrent paused")]
     Paused,
     #[error("torrent busy")]
@@ -159,6 +187,10 @@ pub enum ServiceError {
     Backend(String),
     #[error("{0}")]
     Addon(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
 }
 
 impl From<BackendError> for ServiceError {

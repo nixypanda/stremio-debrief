@@ -98,6 +98,10 @@ prefetch + reuse existing qBittorrent", hence this project.
 16. **Bencode:** no bencode crate. `core/torrent.rs` contains a small lenient
     reader that accepts unsorted dictionary keys and exposes the raw `info`
     byte span; the info hash is SHA-1 of those bytes, never a re-encoding.
+17. **Streaming HTTP body:** `http-body = "1"` is a direct dependency (it is
+    already in axum's graph), so `PlayStream` can implement
+    `http_body::Body` over a `tokio::sync::mpsc::Receiver` and `PlayBody` can
+    stay `'static`. No other crate is added for this.
 
 ## Former proposals (approved by the user)
 
