@@ -203,7 +203,7 @@ impl DownloadBackend for AnyBackend {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum BackendError {
     #[error("{0}")]
     Unavailable(String),
