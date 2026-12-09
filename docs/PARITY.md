@@ -125,7 +125,7 @@ by Stremio keep working.
 
 ### 2.4 Manifest
 
-`id: "local.stremio.cache"` (kept for drop-in replacement, CONTEXT P2),
+`id: "stremio.debrief"`, name "Stremio Debrief" (deliberate change from the Node id `local.stremio.cache`, so both can be installed side by side; CONTEXT P2 now applies to URLs only),
 `resources: ["stream"]`, `catalogs: []`,
 `behaviorHints: { configurable: true, p2p: true }`, `logo:
 <baseUrl>/<token>/assets/logo.png`. `types` is the union of
@@ -162,7 +162,7 @@ synthetic `metadataSource` contributes no types.
 1. **Stored first.** Every file entry with `origin.content == (type, id)` and
    status `Complete` becomes a stream:
    `name = "<Name> ✓\n<Cached>"`, `description = filename`,
-   `behaviorHints = { notWebReady: true, filename, videoSize: len, bingeGroup: "cache-local-stored" }`.
+   `behaviorHints = { notWebReady: true, filename, videoSize: len, bingeGroup: "debrief-stored" }`.
    Its descriptor carries the stored peers, filename, sourceId, type and id.
 2. **Sources.** Manifests are never fetched: use each configured source's
    inline `manifest`, or the default when none was configured (§6). Ask every
@@ -175,7 +175,7 @@ synthetic `metadataSource` contributes no types.
    `name = "<Name> <✓ if any Complete entry has this hash (and fileIdx, if given) else ↓>\n<stream.name or source name>"`,
    `description = stream.description || stream.title || source name`,
    `subtitles = stream.subtitles`,
-   `behaviorHints = { notWebReady: true, filename: descriptor.filename, videoHash: stream.behaviorHints.videoHash, videoSize: stream.behaviorHints.videoSize, bingeGroup: "cache-local-" + (stream.behaviorHints.bingeGroup || source name) }`,
+   `behaviorHints = { notWebReady: true, filename: descriptor.filename, videoHash: stream.behaviorHints.videoHash, videoSize: stream.behaviorHints.videoSize, bingeGroup: "debrief-" + (stream.behaviorHints.bingeGroup || source name) }`,
    `sourceId = manifest.id || the source's display name` (§2.1). A source
    serves `meta` only when its inline manifest declares a `meta` resource.
 4. **Deduplication** by key `(infoHash, fileIdx ?? -1)`, in the order: stored

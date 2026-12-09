@@ -109,7 +109,7 @@ async fn run() -> Result<(), BoxError> {
     write_status_url(&config).await?;
     tracing::info!(
         base_url = config.base_url().as_str(),
-        "Local Cache available"
+        "Stremio Debrief available"
     );
 
     let mut signals = Signals::new()?;

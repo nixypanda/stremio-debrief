@@ -101,7 +101,7 @@ async fn p01_manifest_shape_and_type_union() {
     let response = server.get("manifest.json").await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let manifest: Value = response.json().await.unwrap();
-    assert_eq!(manifest["id"], "local.stremio.cache");
+    assert_eq!(manifest["id"], "stremio.debrief");
     assert_eq!(manifest["resources"], json!(["stream"]));
     assert_eq!(manifest["catalogs"], json!([]));
     assert_eq!(
@@ -488,7 +488,7 @@ async fn p05_stored_first_and_marks() {
             "notWebReady": true,
             "filename": "stored",
             "videoSize": 8192,
-            "bingeGroup": "cache-local-stored"
+            "bingeGroup": "debrief-stored"
         })
     );
     let stored = decode(&server, &streams[0]);
@@ -513,7 +513,7 @@ async fn p05_stored_first_and_marks() {
     );
     assert_eq!(
         streams[1]["behaviorHints"]["bingeGroup"],
-        "cache-local-Mock Source"
+        "debrief-Mock Source"
     );
 
     assert_eq!(

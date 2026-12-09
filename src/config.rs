@@ -559,7 +559,10 @@ fn addon_source(
             manifest
         }
     };
-    if manifest.id.as_deref() == Some("local.stremio.cache") {
+    if matches!(
+        manifest.id.as_deref(),
+        Some("local.stremio.cache" | "stremio.debrief")
+    ) {
         return None;
     }
     if manifest.stream.is_empty() && manifest.meta.is_empty() {

@@ -290,11 +290,11 @@ by `tests/it/support`.
 ### 4.3 `core/stremio.rs` — Stremio-facing concepts
 
 ```rust
-pub const CACHE_NAME: &str = "Local Cache";
+pub const CACHE_NAME: &str = "Stremio Debrief";
 pub const CACHED_LABEL: &str = "Cached";
 pub const CACHED_MARK: &str = "✓";
 pub const DOWNLOAD_MARK: &str = "↓";
-pub const CACHE_BINGE_PREFIX: &str = "cache-local-";
+pub const CACHE_BINGE_PREFIX: &str = "debrief-";
 
 pub struct StremioType(String);                  // non-empty, no control characters; "movie", "series", "anime", "TV", …
 impl StremioType {
@@ -352,7 +352,7 @@ object-form resources keep their own. `serves_streams`/`serves_meta`,
 source serves `meta` only if its manifest declares a `meta` resource.
 `SourceId = manifest.id || the source's display name` (PARITY §2.1). At config
 parse, sources are de-duplicated by URL; an entry is dropped if its manifest id
-is `local.stremio.cache` or its URL points back at this server (same port, path
+is `local.stremio.cache`, `stremio.debrief` or its URL points back at this server (same port, path
 under `/<token>/`), and only URLs ending in `/manifest.json` are accepted. The
 `metadataSource` is the synthetic manifest
 `{ name: "Metadata", meta: [ResourceScope { types: ["series","anime"],

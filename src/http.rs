@@ -357,7 +357,7 @@ async fn manifest<B: DownloadBackend>(
         }
     }
     let value = serde_json::json!({
-        "id": "local.stremio.cache",
+        "id": "stremio.debrief",
         "version": env!("CARGO_PKG_VERSION"),
         "name": ui::MANIFEST_NAME,
         "description": ui::MANIFEST_DESCRIPTION,

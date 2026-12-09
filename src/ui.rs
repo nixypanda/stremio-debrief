@@ -2,7 +2,7 @@ use askama::Template;
 
 use crate::service::{DownloadItem, DownloadStatus, SourceInfo};
 
-pub const MANIFEST_NAME: &str = "Local Cache";
+pub const MANIFEST_NAME: &str = "Stremio Debrief";
 pub const MANIFEST_DESCRIPTION: &str = "Your computer downloads and caches torrents from your Stremio addons, then streams them to your TV over your local network.";
 
 const DOCUMENTATION: &str = "Installation guide";
@@ -173,7 +173,7 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
     },
     GuideSection {
         title: "How it works",
-        body: "The server asks each addon listed under sources in your configuration for streams. Torrent hashes, magnets and .torrent links become Local Cache sources. Selecting one starts the download on the computer and streams the requested file to the TV. Duplicate files share a cache and their trackers are combined. Direct video links and external services are not converted.",
+        body: "The server asks each addon listed under sources in your configuration for streams. Torrent hashes, magnets and .torrent links become Stremio Debrief sources. Selecting one starts the download on the computer and streams the requested file to the TV. Duplicate files share a cache and their trackers are combined. Direct video links and external services are not converted.",
     },
     GuideSection {
         title: "Requirements",
@@ -181,7 +181,7 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
     },
     GuideSection {
         title: "Connect the TV",
-        body: "Open the dashboard address saved in the stateDir on the computer. Click Install in Stremio, or copy the addon address into Stremio's addon installation field. Open a movie or episode and choose a Local Cache source. Original addon sources still use the device that opens them. To add or remove addons, edit sources in the configuration and restart the server.",
+        body: "Open the dashboard address saved in the stateDir on the computer. Click Install in Stremio, or copy the addon address into Stremio's addon installation field. Open a movie or episode and choose a Stremio Debrief source. Original addon sources still use the device that opens them. To add or remove addons, edit sources in the configuration and restart the server.",
     },
     GuideSection {
         title: "Cache and playback",

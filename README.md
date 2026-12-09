@@ -1,7 +1,7 @@
 # stremio-debrief
 
 A Stremio addon that turns your home server into a personal debrid service.
-It lists torrent streams from the addons you already use as **Local Cache**
+It lists torrent streams from the addons you already use as **Stremio Debrief**
 sources, hands the downloading to a backend you already run (qBittorrent in
 the MVP), and streams the file to your TV over HTTP while it downloads. The
 cache is size-bounded and the next episode can be prefetched.
@@ -94,7 +94,7 @@ sudo cat /var/lib/stremio-debrief/addon-url.txt    # addon manifest for Stremio
 
 Open the dashboard and click **Install in Stremio**, or paste the manifest URL
 into Stremio's addon installation field. Then refresh addons on the TV (same
-Stremio account) and pick a **Local Cache** source for a movie or episode.
+Stremio account) and pick a **Stremio Debrief** source for a movie or episode.
 
 ### Without NixOS
 
@@ -285,7 +285,7 @@ L4 differential suite against the Node app (requires `node` and
 - **qBittorrent cannot write the cache:** both services must share the group;
   `cacheDir` must be `2770`; qBittorrent needs `UMask = "0002"` and, when
   sandboxed, `ReadWritePaths` for the cache directory.
-- **No Local Cache sources in Stremio:** check the addon is installed at
+- **No Stremio Debrief sources in Stremio:** check the addon is installed at
   `/<token>/manifest.json`, the `sources` are reachable, and refresh addons in
   Stremio. The dashboard shows the detected sources.
 - **The TV cannot connect:** `baseUrl` must be the address the TV can reach,
