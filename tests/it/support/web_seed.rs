@@ -72,10 +72,18 @@ pub struct WebSeed {
 
 impl WebSeed {
     pub async fn start(files: Vec<(String, Vec<u8>)>) -> Self {
-        let files = files
+        let payload: Vec<u8> = files
+            .iter()
+            .flat_map(|(_, bytes)| bytes.iter().copied())
+            .collect();
+        let single = files.len() == 1;
+        let mut files: HashMap<String, Arc<Vec<u8>>> = files
             .into_iter()
             .map(|(path, bytes)| (path, Arc::new(bytes)))
             .collect();
+        if single {
+            files.insert(String::new(), Arc::new(payload));
+        }
         let state = Arc::new(WebSeedState {
             files,
             throttle: AtomicU64::new(0),
