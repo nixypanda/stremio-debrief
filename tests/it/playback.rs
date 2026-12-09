@@ -1,188 +1,584 @@
-use axum::http::header::{CONTENT_LENGTH, CONTENT_RANGE};
-use axum::http::{Method, StatusCode};
-use stremio_debrief::addons::Addons;
+use std::path::Path;
+
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+use sha2::{Digest, Sha256};
 use stremio_debrief::backend::BackendError;
-use stremio_debrief::config::Config;
-use stremio_debrief::core::cache::Origin;
-use stremio_debrief::core::stremio::{
-    ContentId, ContentRef, ImdbId, PlayDescriptor, SourceId, StremioType,
+use stremio_debrief::core::Timestamp;
+use stremio_debrief::core::cache::{
+    ByteSize, CachedFile, FileProgress, Intent, Origin, PeerHints, RunState, TorrentEntry,
 };
-use stremio_debrief::core::torrent::{FileChoice, FileIdx, TorrentRef};
-use stremio_debrief::service::{Debrief, PlayBody};
-use stremio_debrief::store::Store;
+use stremio_debrief::core::stremio::{ContentRef, PlayDescriptor, SourceId, StremioType};
+use stremio_debrief::core::torrent::{
+    ByteLen, FileChoice, FileIdx, InfoHash, MediaType, RelPath, TorrentRef,
+};
+use stremio_debrief::service::DownloadStatus;
 
-use super::support::fake_backend::{FakeBackend, SeedTorrent};
-use super::support::server::{TestConfig, TestServer};
-use super::support::torrent_builder::{TorrentBuilder, content};
+use super::support::fake_backend::{FakeMethod, SeedTorrent};
+use super::support::server::{TestConfig, TestSeed, TestServer, eventually};
+use super::support::torrent_builder::{BuiltTorrent, TorrentBuilder, content};
 
-fn assert_shareable<T: Send + Sync + 'static>() {}
+fn origin(kind: &str, id: &str) -> Origin {
+    Origin {
+        content: ContentRef {
+            kind: StremioType::parse(kind).unwrap(),
+            id: id.parse().unwrap(),
+        },
+        source: SourceId::new("test"),
+    }
+}
 
-#[tokio::test]
-async fn smoke_cold_play_streams_whole_file() {
-    assert_shareable::<Debrief<FakeBackend>>();
-    let cache = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let source = content(7, 40_000);
-    let built = TorrentBuilder::new("smoke")
-        .piece_len(16 * 1024)
-        .file("smoke/video.mp4", source.clone())
-        .build();
-    let backend = FakeBackend::new(cache.path());
-    let handle = backend.handle();
-    let hash = handle.seed(SeedTorrent {
-        torrent: built.bytes.clone(),
-        files: built.files.clone(),
-        trackers: Vec::new(),
-        web_seeds: Vec::new(),
-        private: false,
-    });
-
-    let config = Config::from_json(
-        &serde_json::json!({
-            "host": "127.0.0.1",
-            "port": 0,
-            "baseUrl": "http://127.0.0.1:0",
-            "token": "smoke-token-0123456789abcdef",
-            "cacheDir": cache.path().to_str().unwrap(),
-            "stateDir": state.path().to_str().unwrap(),
-            "maxCacheBytes": 64 * 1024 * 1024,
-            "minFreeBytes": 0,
-            "prefetchEpisodes": 0,
-            "backend": { "kind": "qbittorrent", "url": "http://127.0.0.1:1" }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let store = Store::open(&state.path().join("state.db")).await.unwrap();
-    let addons = Addons::new(state.path().to_path_buf(), Vec::new(), None);
-    let debrief = Debrief::start(config, store, addons, backend)
-        .await
-        .unwrap();
-
-    let descriptor = PlayDescriptor {
+fn descriptor(hash: InfoHash, choice: FileChoice, kind: &str, id: &str) -> PlayDescriptor {
+    PlayDescriptor {
         torrent: TorrentRef {
             hash,
-            choice: FileChoice::Exact(FileIdx::new(0)),
+            choice,
             trackers: Vec::new(),
             web_seeds: Vec::new(),
             private: false,
             filename_hint: None,
         },
-        origin: Origin {
-            content: ContentRef {
-                kind: StremioType::parse("movie").unwrap(),
-                id: ContentId::Movie(ImdbId::parse("tt1234567").unwrap()),
-            },
-            source: SourceId::new("smoke"),
-        },
+        origin: origin(kind, id),
+    }
+}
+
+fn seed_built(server: &TestServer, built: &BuiltTorrent) -> InfoHash {
+    server.fake().seed(SeedTorrent {
+        torrent: built.bytes.clone(),
+        files: built.files.clone(),
+        trackers: Vec::new(),
+        web_seeds: Vec::new(),
+        private: false,
+    })
+}
+
+fn seeded_entry(
+    hash: InfoHash,
+    idx: u32,
+    path: &str,
+    len: u64,
+    origin: Origin,
+    progress: FileProgress,
+    run: RunState,
+) -> TorrentEntry {
+    let file = CachedFile {
+        idx: FileIdx::new(idx),
+        path: RelPath::parse(path).unwrap(),
+        len: ByteLen::new(len).unwrap(),
+        media: MediaType::from_path(Path::new(path)),
+        origin,
+        intent: Intent::Playback,
+        last_access: Timestamp::from_millis(1),
+        added_at: Timestamp::from_millis(1),
+        progress,
+        paused_downloaded: ByteSize::new(0),
     };
-
-    let response = debrief
-        .open(descriptor.clone(), None, Method::GET)
-        .await
-        .unwrap();
-    assert_eq!(response.status, StatusCode::OK);
-    assert_eq!(
-        response.headers.get(CONTENT_LENGTH).unwrap(),
-        source.len().to_string().as_str()
+    let entry = TorrentEntry::new(
+        hash,
+        PeerHints {
+            trackers: Vec::new(),
+            web_seeds: Vec::new(),
+            private: false,
+        },
+        file,
     );
-    assert!(matches!(response.body, PlayBody::Stream(_)));
+    match run {
+        RunState::Paused => entry.pause(),
+        RunState::Active => entry,
+    }
+}
 
-    handle.arrive_all(hash);
-    let received = axum::body::to_bytes(response.body.into_axum(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(received.as_ref(), source.as_slice());
-
-    handle.fail_all(Some(BackendError::Unavailable("backend down".into())));
-    let cached = debrief
-        .open(descriptor.clone(), None, Method::GET)
-        .await
-        .unwrap();
-    assert_eq!(cached.status, StatusCode::OK);
-    let replay = axum::body::to_bytes(cached.body.into_axum(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(replay.as_ref(), source.as_slice());
-
-    let head = debrief
-        .open(descriptor.clone(), None, Method::HEAD)
-        .await
-        .unwrap();
-    assert_eq!(head.status, StatusCode::OK);
-    assert!(matches!(head.body, PlayBody::Empty));
-
-    let ranged = debrief
-        .open(descriptor, Some("bytes=-1000"), Method::GET)
-        .await
-        .unwrap();
-    assert_eq!(ranged.status, StatusCode::PARTIAL_CONTENT);
-    assert_eq!(
-        ranged.headers.get(CONTENT_RANGE).unwrap(),
-        format!(
-            "bytes {}-{}/{}",
-            source.len() - 1000,
-            source.len() - 1,
-            source.len()
-        )
-        .as_str()
-    );
-    let tail = axum::body::to_bytes(ranged.body.into_axum(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(tail.as_ref(), &source[source.len() - 1000..]);
-
-    debrief.shutdown().await;
+async fn body_exact(response: reqwest::Response, expected: &[u8]) {
+    let bytes = response.bytes().await.unwrap();
+    assert_eq!(bytes.as_ref(), expected);
 }
 
 #[tokio::test]
-async fn smoke_cold_play_over_http() {
+async fn p07_cold_play_head_ranges_and_selection() {
     let server = TestServer::start(TestConfig::default()).await;
-    let source = content(9, 40_000);
-    let built = TorrentBuilder::new("http-smoke")
+    let video = content(11, 32 * 1024);
+    let note = content(12, 8 * 1024);
+    let built = TorrentBuilder::new("pack")
         .piece_len(16 * 1024)
-        .file("http-smoke/video.mp4", source.clone())
+        .file("pack/video.mp4", video.clone())
+        .file("pack/note.txt", note.clone())
         .build();
-    let hash = server.fake().seed(SeedTorrent {
-        torrent: built.bytes.clone(),
-        files: built.files.clone(),
-        trackers: Vec::new(),
-        web_seeds: Vec::new(),
-        private: false,
-    });
-    let descriptor = PlayDescriptor {
-        torrent: TorrentRef {
-            hash,
-            choice: FileChoice::Exact(FileIdx::new(0)),
-            trackers: Vec::new(),
-            web_seeds: Vec::new(),
-            private: false,
-            filename_hint: None,
-        },
-        origin: Origin {
-            content: ContentRef {
-                kind: StremioType::parse("movie").unwrap(),
-                id: ContentId::Movie(ImdbId::parse("tt7654321").unwrap()),
-            },
-            source: SourceId::new("smoke"),
-        },
-    };
-    let response = server
+    let hash = seed_built(&server, &built);
+    server.place_torrent(&built).await;
+    let descriptor = descriptor(
+        hash,
+        FileChoice::Exact(FileIdx::new(0)),
+        "movie",
+        "tt0100001",
+    );
+    let url = server.play_url(&descriptor, None);
+
+    let head = server.client().head(url.as_str()).send().await.unwrap();
+    assert_eq!(head.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        head.headers()[CONTENT_LENGTH].to_str().unwrap(),
+        video.len().to_string()
+    );
+    assert!(server.downloads().await.is_empty(), "HEAD creates no entry");
+
+    let invalid = server
         .client()
-        .get(server.play_url(&descriptor, None))
+        .get(url.as_str())
+        .header(RANGE, format!("bytes={}-", video.len()))
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(invalid.status(), reqwest::StatusCode::RANGE_NOT_SATISFIABLE);
     assert_eq!(
-        response
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
-            .unwrap(),
-        source.len().to_string().as_str()
+        invalid.headers()[CONTENT_RANGE].to_str().unwrap(),
+        format!("bytes */{}", video.len())
     );
+    assert!(
+        server.downloads().await.is_empty(),
+        "an invalid range creates no entry"
+    );
+
+    let mut probe = server
+        .client()
+        .get(url.as_str())
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    server.fake().arrive_pieces(hash, 1);
+    let first = probe.chunk().await.unwrap().unwrap();
+    assert_eq!(first.as_ref(), &video[..1]);
+
+    let items = eventually(
+        "the probe entry",
+        || server.downloads(),
+        |items| items.len() == 1,
+    )
+    .await;
+    assert_eq!(items[0].status, DownloadStatus::Downloading);
+    assert_eq!(items[0].bytes, video.len() as u64);
+    assert_eq!(
+        server.fake().select_calls(hash),
+        vec![vec![FileIdx::new(0)]]
+    );
+    let written = server.fake().files_on_disk();
+    assert!(
+        written.iter().all(|(path, _)| !path.ends_with("note.txt")),
+        "only the selected file is downloaded: {written:?}"
+    );
+    assert!(!written.is_empty());
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn p08_stream_while_downloading_and_rename() {
+    let server = TestServer::start(TestConfig::default()).await;
+    let data = content(21, 96 * 1024);
+    let built = TorrentBuilder::new("movie")
+        .piece_len(16 * 1024)
+        .file("movie/video.mp4", data.clone())
+        .build();
+    let hash = seed_built(&server, &built);
+    server.place_torrent(&built).await;
+    server.fake().incomplete_ext(hash, true);
+    let descriptor = descriptor(
+        hash,
+        FileChoice::Exact(FileIdx::new(0)),
+        "movie",
+        "tt0100002",
+    );
+    let url = server.play_url(&descriptor, None);
+
+    let mut response = server.client().get(url.as_str()).send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let mut received = Vec::new();
+    for _ in 0..6 {
+        server.fake().arrive_pieces(hash, 1);
+        let chunk = response.chunk().await.unwrap().unwrap();
+        let start = received.len();
+        assert_eq!(
+            chunk.as_ref(),
+            &data[start..start + chunk.len()],
+            "chunk at {start} carries the next bytes"
+        );
+        received.extend_from_slice(&chunk);
+    }
+    assert_eq!(received, data);
+    assert_eq!(
+        Sha256::digest(&received).as_slice(),
+        Sha256::digest(&data).as_slice()
+    );
+
+    let root = server.cache_dir().join(hash.to_string()).join("movie");
+    assert!(root.join("video.mp4").exists(), "the last piece renames");
+    assert!(!root.join("video.mp4.!qB").exists());
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn p09_disconnect_continues_download() {
+    let server = TestServer::start(TestConfig::default()).await;
+    let data = content(31, 64 * 1024);
+    let built = TorrentBuilder::new("movie")
+        .piece_len(16 * 1024)
+        .file("movie/video.mp4", data.clone())
+        .build();
+    let hash = seed_built(&server, &built);
+    server.place_torrent(&built).await;
+    let descriptor = descriptor(
+        hash,
+        FileChoice::Exact(FileIdx::new(0)),
+        "movie",
+        "tt0100003",
+    );
+    let url = server.play_url(&descriptor, None);
+
+    let mut response = server.client().get(url.as_str()).send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    server.fake().arrive_pieces(hash, 1);
+    let first = response.chunk().await.unwrap().unwrap();
+    assert_eq!(first.as_ref(), &data[..first.len()]);
+    drop(response);
+
     server.fake().arrive_all(hash);
-    let received = response.bytes().await.unwrap();
-    assert_eq!(received.as_ref(), source.as_slice());
+    eventually(
+        "the detached download to complete",
+        || server.downloads(),
+        |items| {
+            items
+                .iter()
+                .any(|item| item.status == DownloadStatus::Complete)
+        },
+    )
+    .await;
+
+    let path = server
+        .cache_dir()
+        .join(hash.to_string())
+        .join("movie/video.mp4");
+    assert_eq!(std::fs::read(path).unwrap(), data);
+    assert_eq!(server.fake().stop_calls(hash), 0);
+    assert!(server.fake().removed().is_empty());
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn p09_aborted_play_shares_the_ensure() {
+    let server = TestServer::start(TestConfig::default()).await;
+    let data = content(32, 32 * 1024);
+    let built = TorrentBuilder::new("magnet").single(data.clone()).build();
+    let hash = seed_built(&server, &built);
+    server.fake().hold_metadata(hash);
+    let descriptor = descriptor(
+        hash,
+        FileChoice::Exact(FileIdx::new(0)),
+        "movie",
+        "tt0100004",
+    );
+    let url = server.play_url(&descriptor, None);
+
+    let client = server.client().clone();
+    let aborted_url = url.clone();
+    let aborted = tokio::spawn(async move { client.get(aborted_url.as_str()).send().await });
+    eventually(
+        "the ensure to poll for metadata",
+        || async { server.fake().metadata_polls(hash) },
+        |polls| *polls > 0,
+    )
+    .await;
+    aborted.abort();
+    let _ = aborted.await;
+
+    server.fake().release_metadata(hash);
+    let second = server
+        .client()
+        .get(url.as_str())
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    server.fake().arrive_pieces(hash, 1);
+    let byte = second.bytes().await.unwrap();
+    assert_eq!(byte.len(), 1);
+    assert_eq!(server.fake().ensure_calls(hash), 1);
+
+    let pause = format!("torrents/{hash}/pause");
+    eventually(
+        "pause without a leaked pending request",
+        || server.post(&pause),
+        |response| response.status() == reqwest::StatusCode::SEE_OTHER,
+    )
+    .await;
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn p10_cached_play_with_backend_down() {
+    let data = content(41, 40_000);
+    let built = TorrentBuilder::new("cached").single(data.clone()).build();
+    let hash = built.hash;
+    let path = built.files[0].0.clone();
+    let entry = seeded_entry(
+        hash,
+        0,
+        &path,
+        data.len() as u64,
+        origin("movie", "tt0100010"),
+        FileProgress::Complete,
+        RunState::Paused,
+    );
+    let config = TestConfig {
+        idle_release_ms: 60_000,
+        ..TestConfig::default()
+    };
+    let server = TestServer::start_seeded(
+        config,
+        TestSeed {
+            entries: vec![entry],
+            files: vec![(hash, RelPath::parse(&path).unwrap(), data.clone())],
+            ..TestSeed::default()
+        },
+    )
+    .await;
+    server
+        .fake()
+        .fail_all(Some(BackendError::Unavailable("backend down".into())));
+    let descriptor = descriptor(
+        hash,
+        FileChoice::Exact(FileIdx::new(0)),
+        "movie",
+        "tt0100010",
+    );
+    let url = server.play_url(&descriptor, None);
+
+    let head = server.client().head(url.as_str()).send().await.unwrap();
+    assert_eq!(head.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        head.headers()[CONTENT_LENGTH].to_str().unwrap(),
+        data.len().to_string()
+    );
+
+    let ranged = server
+        .client()
+        .get(url.as_str())
+        .header(RANGE, "bytes=100-199")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ranged.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        ranged.headers()[CONTENT_RANGE].to_str().unwrap(),
+        format!("bytes 100-199/{}", data.len())
+    );
+    body_exact(ranged, &data[100..200]).await;
+
+    let suffix = server
+        .client()
+        .get(url.as_str())
+        .header(RANGE, "bytes=-32")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(suffix.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    body_exact(suffix, &data[data.len() - 32..]).await;
+
+    let full = server.client().get(url.as_str()).send().await.unwrap();
+    assert_eq!(full.status(), reqwest::StatusCode::OK);
+    body_exact(full, &data).await;
+
+    assert!(
+        server
+            .fake()
+            .calls()
+            .iter()
+            .all(|call| call.hash != Some(hash)),
+        "the direct path never contacts the backend"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn p11_invalid_cache_file_falls_back() {
+    let missing_data = content(61, 20_000);
+    let missing = TorrentBuilder::new("missing")
+        .single(missing_data.clone())
+        .build();
+    let truncated_data = content(62, 20_000);
+    let truncated = TorrentBuilder::new("truncated")
+        .single(truncated_data.clone())
+        .build();
+    let linked_data = content(63, 20_000);
+    let linked = TorrentBuilder::new("linked")
+        .file("linked/real.mp4", linked_data.clone())
+        .build();
+    let stale_data = content(64, 20_000);
+    let stale = TorrentBuilder::new("stale")
+        .single(stale_data.clone())
+        .build();
+
+    let cases = [
+        (&missing, missing_data, FileProgress::Complete),
+        (&truncated, truncated_data.clone(), FileProgress::Complete),
+        (&linked, linked_data.clone(), FileProgress::Complete),
+        (&stale, stale_data.clone(), FileProgress::Downloading),
+    ];
+    let mut entries = Vec::new();
+    let mut files = Vec::new();
+    for (built, data, progress) in &cases {
+        let path = match built.hash == linked.hash {
+            true => "link.mp4".to_string(),
+            false => built.files[0].0.clone(),
+        };
+        entries.push(seeded_entry(
+            built.hash,
+            0,
+            &path,
+            data.len() as u64,
+            origin("movie", "tt0100011"),
+            progress.clone(),
+            RunState::Active,
+        ));
+        files.push((built.hash, RelPath::parse(&path).unwrap(), data.clone()));
+    }
+    let server = TestServer::start_seeded(
+        TestConfig::default(),
+        TestSeed {
+            entries,
+            files,
+            ..TestSeed::default()
+        },
+    )
+    .await;
+    server.fake().set_auto_complete(true);
+
+    std::fs::remove_file(
+        server
+            .cache_dir()
+            .join(missing.hash.to_string())
+            .join(&missing.files[0].0),
+    )
+    .unwrap();
+
+    let truncated_path = server
+        .cache_dir()
+        .join(truncated.hash.to_string())
+        .join(&truncated.files[0].0);
+    std::fs::write(&truncated_path, &truncated_data[..truncated_data.len() / 2]).unwrap();
+
+    let linked_path = server
+        .cache_dir()
+        .join(linked.hash.to_string())
+        .join("link.mp4");
+    std::fs::remove_file(&linked_path).unwrap();
+    let outside = server.state_dir().join("outside.mp4");
+    let mut outside_data = linked_data.clone();
+    outside_data[0] ^= 0xff;
+    std::fs::write(&outside, &outside_data).unwrap();
+    std::os::unix::fs::symlink(&outside, &linked_path).unwrap();
+
+    for (built, data, _) in &cases {
+        seed_built(&server, built);
+        let locate_before = server.fake().call_count(FakeMethod::Locate);
+        let descriptor = descriptor(
+            built.hash,
+            FileChoice::Exact(FileIdx::new(0)),
+            "movie",
+            "tt0100011",
+        );
+        let response = server
+            .client()
+            .get(server.play_url(&descriptor, None))
+            .header(RANGE, "bytes=0-0")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::PARTIAL_CONTENT,
+            "{} falls back instead of failing",
+            built.name
+        );
+        let byte = response.bytes().await.unwrap();
+        assert_eq!(
+            byte.as_ref(),
+            &data[..1],
+            "{} serves the torrent",
+            built.name
+        );
+        assert!(
+            server.fake().call_count(FakeMethod::Locate) > locate_before,
+            "{} took the backend path",
+            built.name
+        );
+    }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn p12_largest_video_and_explicit_idx() {
+    let server = TestServer::start(TestConfig::default()).await;
+    let sample = content(51, 40 * 1024);
+    let a = content(52, 10 * 1024);
+    let b = content(53, 20 * 1024);
+    let built = TorrentBuilder::new("pack")
+        .piece_len(4 * 1024)
+        .file("pack/sample.mp4", sample)
+        .file("pack/a.mkv", a.clone())
+        .file("pack/b.mp4", b.clone())
+        .build();
+    let hash = seed_built(&server, &built);
+    server.place_torrent(&built).await;
+
+    let largest = descriptor(hash, FileChoice::LargestVideo, "movie", "tt0100020");
+    let head = server
+        .client()
+        .head(server.play_url(&largest, None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        head.headers()[CONTENT_LENGTH].to_str().unwrap(),
+        b.len().to_string()
+    );
+    assert!(
+        head.headers()[CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .ends_with("b.mp4")
+    );
+
+    let exact = descriptor(
+        hash,
+        FileChoice::Exact(FileIdx::new(1)),
+        "movie",
+        "tt0100020",
+    );
+    let head = server
+        .client()
+        .head(server.play_url(&exact, None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        head.headers()[CONTENT_LENGTH].to_str().unwrap(),
+        a.len().to_string()
+    );
+    assert!(
+        head.headers()[CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .ends_with("a.mkv")
+    );
+
     server.shutdown().await;
 }
