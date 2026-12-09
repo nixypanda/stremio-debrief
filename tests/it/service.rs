@@ -1126,6 +1126,84 @@ async fn truncated_stream_ends_with_an_error() {
 }
 
 #[tokio::test]
+async fn stream_survives_a_transient_stopped_status() {
+    let cache = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let source = content(43, 64 * 1024);
+    let built = TorrentBuilder::new("transient")
+        .piece_len(16 * 1024)
+        .file("transient/video.mp4", source.clone())
+        .build();
+    let backend = FakeBackend::new(cache.path());
+    let handle = backend.handle();
+    let hash = seed_backend(&handle, &built);
+    let debrief = start(
+        cache.path(),
+        state.path(),
+        backend,
+        disk(u64::MAX / 2),
+        serde_json::json!({}),
+    )
+    .await;
+    let response = debrief
+        .open(descriptor(hash, 0, movie()), None, Method::GET)
+        .await
+        .unwrap();
+    handle.set_stopped(hash, true);
+    let before = handle.call_count(FakeMethod::Status);
+    wait_until(|| handle.call_count(FakeMethod::Status) > before).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    handle.set_stopped(hash, false);
+    handle.arrive_all(hash);
+    let PlayBody::Stream(stream) = response.body else {
+        panic!("a GET streams");
+    };
+    let collected = axum::body::to_bytes(axum::body::Body::new(stream), usize::MAX)
+        .await
+        .expect("a transient stopped reading must not end the stream");
+    assert_eq!(collected.as_ref(), source.as_slice());
+    debrief.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_ends_when_the_torrent_stays_stopped() {
+    let cache = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let built = TorrentBuilder::new("stopped")
+        .piece_len(16 * 1024)
+        .file("stopped/video.mp4", content(44, 64 * 1024))
+        .build();
+    let backend = FakeBackend::new(cache.path());
+    let handle = backend.handle();
+    let hash = seed_backend(&handle, &built);
+    let debrief = start(
+        cache.path(),
+        state.path(),
+        backend,
+        disk(u64::MAX / 2),
+        serde_json::json!({}),
+    )
+    .await;
+    let response = debrief
+        .open(descriptor(hash, 0, movie()), None, Method::GET)
+        .await
+        .unwrap();
+    handle.set_stopped(hash, true);
+    let PlayBody::Stream(stream) = response.body else {
+        panic!("a GET streams");
+    };
+    let collected = tokio::time::timeout(
+        Duration::from_secs(8),
+        axum::body::to_bytes(axum::body::Body::new(stream), usize::MAX),
+    )
+    .await
+    .expect("a torrent that stays stopped must end the stream");
+    let error = collected.expect_err("a torrent that stays stopped must not deliver bytes");
+    assert!(error.to_string().contains("torrent stopped"), "{error}");
+    debrief.shutdown().await;
+}
+
+#[tokio::test]
 async fn get_during_orphan_reclaim_is_not_stopped() {
     let cache = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();

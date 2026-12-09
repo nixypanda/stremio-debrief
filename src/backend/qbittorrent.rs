@@ -21,6 +21,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+const START_TIMEOUT: Duration = Duration::from_secs(10);
 const SELECTED_PRIORITY: u32 = 1;
 const LEGACY_MAX_PRIORITY: u32 = 7;
 
@@ -230,7 +231,19 @@ impl QbitBackend {
         if state_is_queued(state_of(&entry)) {
             self.force_start(hash).await?;
         }
-        Ok(())
+        let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+        loop {
+            let entry = self.require_ours(hash).await?;
+            if !state_is_stopped(state_of(&entry)) {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(BackendError::Unavailable(
+                    "qBittorrent did not start the torrent".into(),
+                ));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
     }
 
     async fn force_start(&self, hash: InfoHash) -> Result<(), BackendError> {

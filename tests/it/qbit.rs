@@ -496,6 +496,53 @@ async fn qbit_select_sends_one_prio_request() {
 }
 
 #[tokio::test]
+async fn qbit_select_waits_until_started() {
+    let webui = QbitWebUi::start().await;
+    let hash = hash();
+    let entry = |state: &str| {
+        let mut entry = ours_entry(hash);
+        entry["state"] = json!(state);
+        json!([entry])
+    };
+    webui.route(
+        "/api/v2/torrents/info",
+        vec![
+            Reply::json(entry("stalledDL")),
+            Reply::json(entry("stalledDL")),
+            Reply::json(entry("stalledDL")),
+            Reply::json(entry("stalledDL")),
+            Reply::json(entry("stoppedDL")),
+            Reply::json(entry("stoppedDL")),
+            Reply::json(entry("stoppedDL")),
+            Reply::json(entry("stalledDL")),
+        ],
+    );
+    webui.route(
+        "/api/v2/torrents/files",
+        vec![Reply::json(json!([
+            { "index": 0, "size": 10, "progress": 0.0, "priority": 0 }
+        ]))],
+    );
+    webui.route("/api/v2/torrents/filePrio", vec![Reply::empty()]);
+    webui.route("/api/v2/torrents/start", vec![Reply::empty()]);
+    let backend = qbit_backend(&webui);
+    backend
+        .select(&BackendRef::new(hash), &[FileIdx::new(0)])
+        .await
+        .unwrap();
+    let requests = webui.requests();
+    let start = requests
+        .iter()
+        .position(|request| request.path == "/api/v2/torrents/start")
+        .expect("a start request");
+    let polls = requests[start..]
+        .iter()
+        .filter(|request| request.path == "/api/v2/torrents/info")
+        .count();
+    assert!(polls >= 3, "{polls}");
+}
+
+#[tokio::test]
 async fn qbit_select_never_uses_max_priority() {
     let webui = QbitWebUi::start().await;
     let hash = hash();

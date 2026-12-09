@@ -82,6 +82,7 @@ impl<B: DownloadBackend> Inner<B> {
         let mut piece_map: Option<PieceMap> = None;
         let mut backoff = MIN_BACKOFF;
         let mut last_status: Option<tokio::time::Instant> = None;
+        let mut stopped_since: Option<tokio::time::Instant> = None;
         while position <= end {
             if sender.is_closed() {
                 return;
@@ -119,12 +120,26 @@ impl<B: DownloadBackend> Inner<B> {
                     last_status = Some(tokio::time::Instant::now());
                     if let Ok(statuses) = self.backend.status().await {
                         let current = statuses.iter().find(|status| status.hash == hash);
-                        if current.is_none_or(|status| status.stopped) {
-                            self.clear_ready(hash);
-                            let _ = sender
-                                .send(Err(std::io::Error::other("torrent stopped")))
-                                .await;
-                            return;
+                        match current {
+                            None => {
+                                self.clear_ready(hash);
+                                let _ = sender
+                                    .send(Err(std::io::Error::other("torrent stopped")))
+                                    .await;
+                                return;
+                            }
+                            Some(status) if status.stopped => {
+                                let since =
+                                    stopped_since.get_or_insert_with(tokio::time::Instant::now);
+                                if since.elapsed() >= STOPPED_GRACE {
+                                    self.clear_ready(hash);
+                                    let _ = sender
+                                        .send(Err(std::io::Error::other("torrent stopped")))
+                                        .await;
+                                    return;
+                                }
+                            }
+                            Some(_) => stopped_since = None,
                         }
                     }
                 }
@@ -136,6 +151,7 @@ impl<B: DownloadBackend> Inner<B> {
                 continue;
             }
             backoff = MIN_BACKOFF;
+            stopped_since = None;
             if file.is_none() {
                 match self
                     .open_backend_file(hash, &reference, &chosen, path.clone(), &sender)

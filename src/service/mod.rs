@@ -48,6 +48,7 @@ const CHUNK: usize = 256 * 1024;
 const CHANNEL_CAPACITY: usize = 4;
 const MIN_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(1);
+const STOPPED_GRACE: Duration = Duration::from_secs(3);
 const METADATA_POLL: Duration = Duration::from_millis(250);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const ABORT_GRACE: Duration = Duration::from_secs(1);

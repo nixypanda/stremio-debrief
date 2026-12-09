@@ -1022,6 +1022,12 @@ impl FakeHandle {
         selected
     }
 
+    pub fn set_stopped(&self, hash: InfoHash, stopped: bool) {
+        if let Some(torrent) = self.inner.torrents.lock().unwrap().get_mut(&hash) {
+            torrent.stopped = stopped;
+        }
+    }
+
     pub fn stopped(&self, hash: InfoHash) -> bool {
         self.inner
             .torrents
