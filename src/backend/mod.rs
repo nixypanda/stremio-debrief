@@ -7,7 +7,7 @@ pub mod qbittorrent;
 
 use crate::backend::qbittorrent::QbitBackend;
 use crate::core::torrent::{
-    Availability, ChosenFile, FileIdx, FileKey, InfoHash, TorrentLayout, TorrentRef,
+    Availability, ChosenFile, FileIdx, InfoHash, TorrentLayout, TorrentRef,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,30 +43,7 @@ pub enum Metadata {
     Ready(TorrentLayout),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BackendFileStatus {
-    pub key: FileKey,
-    pub done: bool,
-    pub selected: bool,
-    pub downloaded: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TorrentPhase {
-    Metadata,
-    Verifying,
-    Ready,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BackendTorrentStatus {
-    pub hash: InfoHash,
-    pub peers: u32,
-    pub speed: u64,
-    pub stopped: bool,
-    pub phase: TorrentPhase,
-    pub files: Vec<BackendFileStatus>,
-}
+pub use crate::core::{BackendFileStatus, BackendTorrentStatus, TorrentPhase};
 
 pub trait DownloadBackend: Send + Sync + 'static {
     fn capabilities(&self) -> Capabilities;

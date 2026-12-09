@@ -1168,3 +1168,190 @@ async fn get_during_orphan_reclaim_is_not_stopped() {
     }
     debrief.shutdown().await;
 }
+
+#[tokio::test]
+async fn meaningful_play_promotes_the_prefetch_intent() {
+    let cache = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let played = TorrentBuilder::new("played")
+        .file("played/e2.mp4", content(40, 20_000))
+        .build();
+    let other = TorrentBuilder::new("other")
+        .file("other/o.mp4", content(41, 20_000))
+        .build();
+    let backend = FakeBackend::new(cache.path());
+    let handle = backend.handle();
+    let hash = seed_backend(&handle, &played);
+    let other_hash = seed_backend(&handle, &other);
+    let prefetched = entry(
+        hash,
+        cached(
+            0,
+            "played/e2.mp4",
+            file_len(&played, 0),
+            episode_content(2),
+            Intent::Prefetch {
+                parent: episode("tt1234567", 1, 1),
+            },
+            FileProgress::Downloading,
+        ),
+    );
+    let cursor = PlaybackCursor {
+        kind: StremioType::parse("series").unwrap(),
+        episode: episode("tt1234567", 1, 1),
+        hash,
+        source: SourceId::new("service"),
+        metadata_source: None,
+    };
+    let debrief = start_seeded(
+        cache.path(),
+        state.path(),
+        backend,
+        disk(u64::MAX / 2),
+        serde_json::json!({
+            "maxCacheBytes": 20_500,
+            "prefetchEpisodes": 1,
+            "metadataTimeoutMs": 1000,
+        }),
+        vec![prefetched],
+        Some(cursor),
+    )
+    .await;
+    let response = debrief
+        .open(descriptor(hash, 0, episode_content(2)), None, Method::GET)
+        .await
+        .unwrap();
+    drop(response.body);
+    let items = wait_for_downloads(&debrief, |items| {
+        items
+            .iter()
+            .any(|item| item.info_hash == hash && !item.prefetch)
+    })
+    .await;
+    assert!(
+        items
+            .iter()
+            .any(|item| item.info_hash == hash && !item.prefetch)
+    );
+    let later = debrief
+        .open(
+            descriptor(other_hash, 0, movie()),
+            Some("bytes=0-0"),
+            Method::GET,
+        )
+        .await;
+    assert!(matches!(later, Err(ServiceError::CacheFull)));
+    assert!(
+        debrief
+            .downloads()
+            .await
+            .iter()
+            .any(|item| item.info_hash == hash),
+        "a promoted entry is not dropped by a playback admission"
+    );
+    debrief.shutdown().await;
+}
+
+#[tokio::test]
+async fn second_evict_is_rejected_while_the_first_runs() {
+    let cache = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let built = TorrentBuilder::new("busy")
+        .file("busy/a.mp4", content(42, 20_000))
+        .build();
+    let backend = FakeBackend::new(cache.path());
+    let handle = backend.handle();
+    let hash = seed_backend(&handle, &built);
+    let paused = entry(
+        hash,
+        cached(
+            0,
+            "busy/a.mp4",
+            file_len(&built, 0),
+            movie(),
+            Intent::Playback,
+            FileProgress::Complete,
+        ),
+    )
+    .pause();
+    let debrief = Arc::new(
+        start_seeded(
+            cache.path(),
+            state.path(),
+            backend,
+            disk(u64::MAX / 2),
+            serde_json::json!({}),
+            vec![paused],
+            None,
+        )
+        .await,
+    );
+    let gate = handle.hold_remove(hash);
+    let first = tokio::spawn({
+        let debrief = debrief.clone();
+        async move { debrief.evict(hash).await }
+    });
+    wait_until(|| handle.call_count(FakeMethod::Remove) >= 1).await;
+    let second = tokio::time::timeout(Duration::from_millis(300), debrief.evict(hash)).await;
+    assert!(
+        matches!(second, Ok(Err(ServiceError::EvictBusy))),
+        "a second evict must be refused immediately"
+    );
+    gate.open();
+    first.await.unwrap().unwrap();
+    debrief.shutdown().await;
+}
+
+#[derive(Clone, Default)]
+struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+    type Writer = Capture;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+#[tokio::test]
+async fn maintenance_warns_once_per_backend_outage() {
+    let capture = Capture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let cache = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let backend = FakeBackend::new(cache.path());
+    let handle = backend.handle();
+    let debrief = start(
+        cache.path(),
+        state.path(),
+        backend,
+        disk(u64::MAX / 2),
+        serde_json::json!({ "maintenanceIntervalMs": 20 }),
+    )
+    .await;
+    handle.fail_all(Some(BackendError::Unavailable("outage".into())));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    handle.fail_all(None);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    handle.fail_all(Some(BackendError::Unavailable("outage".into())));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    debrief.shutdown().await;
+    let log = String::from_utf8_lossy(&capture.0.lock().unwrap()).to_string();
+    assert_eq!(log.matches("maintenance status").count(), 2, "{log}");
+    assert_eq!(log.matches("backend reachable again").count(), 1, "{log}");
+}

@@ -297,7 +297,8 @@ All three run under the mutation lock. Unknown hash (no entries) → 404.
   intent Prefetch if it was a prefetch), and wake prefetch.
 - **evict:** if maintenance is running, an eviction is in progress, the torrent
   is still resolving metadata, or it has readers, pending requests or direct
-  readers → 409 `evictBusy`. Otherwise remove it from the backend, delete
+  readers → 409 `evictBusy`, answered immediately rather than queued behind
+  the mutation lock. Otherwise remove it from the backend, delete
   `cacheDir/<hash>` and `stateDir/torrents/<hash>.torrent`, delete the entries,
   persist. Partial data is deleted too.
 
@@ -389,6 +390,15 @@ again with purpose Playback. Otherwise → 507.
 5. If `free < minFreeBytes`: run `S-EVICT` with `need = 0` and purpose
    Maintenance. If that fails: mark every non-Complete entry of every live
    torrent `Failed(noDisk)` and stop those torrents.
+
+Shell housekeeping (not part of the pure `maintain`): a backend torrent in our
+category that has no store entry, no in-flight ensure, no readers or pending
+requests and no eviction in progress, and that has been idle for more than
+`idleReleaseMs`, is removed from the backend **without deleting its data**
+(`remove(delete_data = false)`); its cached layout and access records are
+forgotten. A torrent of unknown age gets a full `idleReleaseMs` from first
+sight. Torrents outside our qBittorrent category are never listed, stopped or
+removed.
 
 ### 4.4 `S-START`: startup
 

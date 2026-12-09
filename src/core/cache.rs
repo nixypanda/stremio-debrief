@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use crate::backend::BackendFileStatus;
 use crate::core::prefetch::PlaybackCursor;
 use crate::core::stremio::{ContentId, ContentRef, SourceId, StremioType};
 use crate::core::torrent::{
     ByteLen, FileIdx, FileKey, InfoHash, MediaType, RelPath, Tracker, WebSeed,
 };
+use crate::core::{BackendFileStatus, BackendTorrentStatus, TorrentPhase};
 use crate::core::{IDLE_GRACE, Timestamp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -48,6 +48,129 @@ pub enum FileFailure {
     MetadataTimeout,
     NoDisk,
     Backend(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloadStatus {
+    Paused,
+    Complete,
+    Metadata,
+    Verifying,
+    Downloading,
+    Error,
+}
+
+pub struct DownloadInputs<'a> {
+    pub run: RunState,
+    pub progress: &'a FileProgress,
+    pub len: ByteLen,
+    pub paused_downloaded: ByteSize,
+    pub phase: TorrentPhase,
+    pub backend: Option<&'a BackendTorrentStatus>,
+    pub file: Option<&'a BackendFileStatus>,
+}
+
+pub struct DownloadView {
+    pub status: DownloadStatus,
+    pub downloaded: u64,
+    pub progress: f64,
+    pub peers: u32,
+    pub speed: u64,
+    pub error: Option<String>,
+}
+
+fn failure_text(progress: &FileProgress) -> Option<String> {
+    match progress {
+        FileProgress::Downloading | FileProgress::Complete => None,
+        FileProgress::Failed(FileFailure::MetadataTimeout) => Some("metadataTimeout".to_string()),
+        FileProgress::Failed(FileFailure::NoDisk) => Some("noDisk".to_string()),
+        FileProgress::Failed(FileFailure::Backend(message)) => Some(message.clone()),
+    }
+}
+
+pub fn promoted_intent(current: Option<&Intent>, meaningful: bool) -> Intent {
+    if meaningful {
+        Intent::Playback
+    } else {
+        current.cloned().unwrap_or(Intent::Playback)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrphanDecision {
+    Tracked,
+    Observe,
+    Wait,
+    Reclaim,
+}
+
+pub fn orphan_decision(
+    tracked: bool,
+    access: Option<Timestamp>,
+    at: Timestamp,
+    idle: Duration,
+) -> OrphanDecision {
+    if tracked {
+        return OrphanDecision::Tracked;
+    }
+    match access {
+        None => OrphanDecision::Observe,
+        Some(stamp) if at.since(stamp) > idle => OrphanDecision::Reclaim,
+        Some(_) => OrphanDecision::Wait,
+    }
+}
+
+pub fn download_view(input: DownloadInputs<'_>) -> DownloadView {
+    let paused = input.run == RunState::Paused;
+    let complete = *input.progress == FileProgress::Complete;
+    let done = input.file.is_some_and(|file| file.done);
+    let status = if paused {
+        DownloadStatus::Paused
+    } else if complete {
+        DownloadStatus::Complete
+    } else {
+        match input.phase {
+            TorrentPhase::Metadata => DownloadStatus::Metadata,
+            TorrentPhase::Verifying => DownloadStatus::Verifying,
+            TorrentPhase::Ready if done => DownloadStatus::Complete,
+            TorrentPhase::Ready if matches!(input.progress, FileProgress::Failed(_)) => {
+                DownloadStatus::Error
+            }
+            TorrentPhase::Ready => DownloadStatus::Downloading,
+        }
+    };
+    let downloaded = if paused && !complete {
+        input.paused_downloaded.get()
+    } else if done || complete {
+        input.len.get()
+    } else {
+        input.file.map_or(0, |file| file.downloaded)
+    };
+    let progress = if input.len.get() == 0 {
+        0.0
+    } else {
+        downloaded as f64 / input.len.get() as f64
+    };
+    let error = match status {
+        DownloadStatus::Metadata | DownloadStatus::Verifying => None,
+        _ => failure_text(input.progress),
+    };
+    let (peers, speed) = if paused {
+        (0, 0)
+    } else {
+        input
+            .backend
+            .map_or((0, 0), |backend| (backend.peers, backend.speed))
+    };
+    DownloadView {
+        status,
+        downloaded,
+        progress,
+        peers,
+        speed,
+        error,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1490,6 +1613,96 @@ mod tests {
                 }
                 EvictionPlan::Insufficient { .. } => prop_assert!(!fits(total - evicted_total, free + evicted_total)),
             }
+        }
+    }
+
+    struct DownloadCase {
+        run: RunState,
+        progress: FileProgress,
+        len: u64,
+        paused_downloaded: u64,
+        phase: TorrentPhase,
+        backend: bool,
+        done: bool,
+        backend_downloaded: u64,
+        peers: u32,
+        speed: u64,
+    }
+
+    impl Default for DownloadCase {
+        fn default() -> Self {
+            Self {
+                run: RunState::Active,
+                progress: FileProgress::Downloading,
+                len: 1000,
+                paused_downloaded: 0,
+                phase: TorrentPhase::Ready,
+                backend: true,
+                done: false,
+                backend_downloaded: 0,
+                peers: 7,
+                speed: 11,
+            }
+        }
+    }
+
+    type DownloadRow = (
+        &'static str,
+        DownloadCase,
+        DownloadStatus,
+        u64,
+        Option<&'static str>,
+        u32,
+    );
+
+    #[test]
+    #[rustfmt::skip]
+    fn s_downloads_table() {
+        let rows: Vec<DownloadRow> = vec![
+            ("paused incomplete", DownloadCase { run: RunState::Paused, paused_downloaded: 300, backend_downloaded: 900, ..DownloadCase::default() }, DownloadStatus::Paused, 300, None, 0),
+            ("paused complete", DownloadCase { run: RunState::Paused, progress: FileProgress::Complete, paused_downloaded: 300, ..DownloadCase::default() }, DownloadStatus::Paused, 1000, None, 0),
+            ("complete beats phase", DownloadCase { progress: FileProgress::Complete, phase: TorrentPhase::Metadata, ..DownloadCase::default() }, DownloadStatus::Complete, 1000, None, 7),
+            ("metadata beats backend done", DownloadCase { phase: TorrentPhase::Metadata, done: true, backend_downloaded: 400, ..DownloadCase::default() }, DownloadStatus::Metadata, 1000, None, 7),
+            ("verifying", DownloadCase { phase: TorrentPhase::Verifying, done: true, backend_downloaded: 400, ..DownloadCase::default() }, DownloadStatus::Verifying, 1000, None, 7),
+            ("backend done beats error", DownloadCase { progress: FileProgress::Failed(FileFailure::NoDisk), done: true, ..DownloadCase::default() }, DownloadStatus::Complete, 1000, Some("noDisk"), 7),
+            ("error beats downloading", DownloadCase { progress: FileProgress::Failed(FileFailure::NoDisk), backend_downloaded: 400, ..DownloadCase::default() }, DownloadStatus::Error, 400, Some("noDisk"), 7),
+            ("downloading", DownloadCase { backend_downloaded: 400, ..DownloadCase::default() }, DownloadStatus::Downloading, 400, None, 7),
+            ("no backend status", DownloadCase { backend: false, ..DownloadCase::default() }, DownloadStatus::Downloading, 0, None, 0),
+            ("metadata hides error", DownloadCase { progress: FileProgress::Failed(FileFailure::Backend("boom".into())), phase: TorrentPhase::Metadata, ..DownloadCase::default() }, DownloadStatus::Metadata, 0, None, 7),
+        ];
+        for (name, case, status, downloaded, error, peers) in rows {
+            let hash = hash(K);
+            let file = BackendFileStatus { key: key(K, 0), done: case.done, selected: true, downloaded: case.backend_downloaded };
+            let backend = BackendTorrentStatus { hash, peers: case.peers, speed: case.speed, stopped: false, phase: case.phase, files: vec![file] };
+            let view = download_view(DownloadInputs {
+                run: case.run,
+                progress: &case.progress,
+                len: ByteLen::new(case.len).expect("non-zero length"),
+                paused_downloaded: ByteSize::new(case.paused_downloaded),
+                phase: case.phase,
+                backend: case.backend.then_some(&backend),
+                file: case.backend.then_some(&file),
+            });
+            assert_eq!(view.status, status, "{name}");
+            assert_eq!(view.downloaded, downloaded, "{name}");
+            assert_eq!(view.error.as_deref(), error, "{name}");
+            assert_eq!(view.peers, peers, "{name}");
+            assert_eq!(view.progress, downloaded as f64 / 1000.0, "{name}");
+        }
+    }
+
+    #[test]
+    fn s_orphan_decision_table() {
+        let at = ts(1_000_000);
+        let idle = Duration::from_secs(60);
+        let rows = [
+            (true, None, OrphanDecision::Tracked),
+            (false, None, OrphanDecision::Observe),
+            (false, Some(ts(940_000)), OrphanDecision::Wait),
+            (false, Some(ts(939_999)), OrphanDecision::Reclaim),
+        ];
+        for (tracked, access, expected) in rows {
+            assert_eq!(orphan_decision(tracked, access, at, idle), expected);
         }
     }
 }

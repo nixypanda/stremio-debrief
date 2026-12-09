@@ -517,7 +517,27 @@ pub enum Action {
 pub fn maintain(entries, live, backend: &[BackendFileStatus], protect, usage, limits,
                 idle_release: Duration, now) -> Vec<Action>;
 pub fn on_startup(entries, cursor: Option<&PlaybackCursor>) -> Vec<Action>;
+
+pub enum DownloadStatus { Paused, Complete, Metadata, Verifying, Downloading, Error }
+pub struct DownloadInputs<'a> { pub run: RunState, pub progress: &'a FileProgress, pub len: ByteLen,
+    pub paused_downloaded: ByteSize, pub phase: TorrentPhase,
+    pub backend: Option<&'a BackendTorrentStatus>, pub file: Option<&'a BackendFileStatus> }
+pub struct DownloadView { pub status: DownloadStatus, pub downloaded: u64, pub progress: f64,
+    pub peers: u32, pub speed: u64, pub error: Option<String> }
+pub fn download_view(input: DownloadInputs<'_>) -> DownloadView;
+
+pub fn promoted_intent(current: Option<&Intent>, meaningful: bool) -> Intent;
+pub enum OrphanDecision { Tracked, Observe, Wait, Reclaim }
+pub fn orphan_decision(tracked: bool, access: Option<Timestamp>, at: Timestamp,
+                       idle: Duration) -> OrphanDecision;
 ```
+
+`download_view` owns the S-DOWNLOADS precedence and byte accounting, so the
+shell only gathers inputs and maps the result. `promoted_intent` is the single
+Prefetch→Playback promotion rule, used by admission and by direct play.
+`orphan_decision` is the eligibility rule for reclaiming backend torrents with
+no store entry: an unknown age is `Observe` (start the idle clock), never an
+immediate reclaim.
 
 `admit` decides from the snapshot whether the file is already tracked (an
 entry with `key` exists) or new. `steps` are in execution order: attempt-1
@@ -723,11 +743,24 @@ torrent row and all its file rows inside one `BEGIN IMMEDIATE` transaction) and
 ### 5.5 `service.rs` — `Debrief<B: DownloadBackend>`
 
 - Holds `Config`, `Store`, `Addons`, `B`, and `Mutex<LiveState>`. `LiveState`
-  contains readers and pending counts, `live_access` (backend reads) and
-  `direct_access` (direct file views), in-flight `ensure`s (single-flight per
-  hash), the eviction gate (`hash → Notify`), the prefetch generation and
-  `Option<Prefetch>`. `Debrief::config()` and `Debrief::play_key()` expose the
-  parsed configuration to `http.rs`.
+  is one `Slot` per info hash with readers and pending counts, `live_access`
+  (backend reads), `direct_access` (direct file views), an in-flight `ensure`
+  (single-flight per hash), the eviction gate (`Notify`), and a `SlotPhase`
+  (`Unknown`, `Verifying(layout)` or `Ready(layout)`) that replaces the former
+  `layout: Option` + `verifying: bool` pair, so a contradictory phase cannot be
+  built. The prefetch generation and `Option<Prefetch>` live beside the slots.
+  `Debrief::config()` and `Debrief::play_key()` expose the parsed configuration
+  to `http.rs`.
+- `downloads()` gathers the slot phase, the persisted file and the backend
+  status and maps `core::cache::download_view` into `DownloadItem`. Intent
+  promotion after a meaningful play is `core::cache::promoted_intent` on both
+  the admission path and the direct-play touch. Backend status types
+  (`BackendFileStatus`, `TorrentPhase`, `BackendTorrentStatus`) are core types
+  re-exported by `backend`.
+- `evict` answers immediately - 409 `evictBusy` while maintenance is running, an
+  eviction of that hash is in progress, metadata is still resolving, or readers
+  or pending requests exist - instead of queueing behind the mutation lock.
+  `EvictionGate::close` refuses to overwrite an existing gate.
 - **One mutation lock** (`tokio::sync::Mutex<()>`) serializes every operation
   that changes cache state: select, pause, resume, evict, maintenance and
   obsolete-prefetch cancellation. This mirrors the Node `selection` promise

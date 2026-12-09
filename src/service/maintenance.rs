@@ -139,14 +139,28 @@ impl<B: DownloadBackend> Inner<B> {
             .map(|status| (status.hash, status.phase))
             .collect();
         for (hash, slot) in state.slots.iter_mut() {
-            slot.verifying = reported.get(hash) == Some(&TorrentPhase::Verifying);
+            match reported.get(hash) {
+                Some(TorrentPhase::Verifying) => {
+                    if let Some(layout) = slot.phase.layout().cloned() {
+                        slot.phase = SlotPhase::Verifying(layout);
+                    }
+                }
+                Some(TorrentPhase::Ready) => {
+                    if let Some(layout) = slot.phase.layout().cloned() {
+                        slot.phase = SlotPhase::Ready(layout);
+                    }
+                }
+                Some(TorrentPhase::Metadata) => slot.phase = SlotPhase::Unknown,
+                None => {}
+            }
         }
         state
             .slots
             .values()
             .filter_map(|slot| {
                 let entry = slot.entry.as_ref()?;
-                (entry.run() == RunState::Active && slot.layout.is_some()).then(|| entry.hash())
+                (entry.run() == RunState::Active && slot.phase.layout().is_some())
+                    .then(|| entry.hash())
             })
             .collect()
     }
@@ -155,11 +169,26 @@ impl<B: DownloadBackend> Inner<B> {
         if self.closing() {
             return Ok(());
         }
+        struct Running<'a>(&'a AtomicBool);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        self.maintenance_running.store(true, Ordering::SeqCst);
+        let _running = Running(&self.maintenance_running);
         let _mutation = self.mutation.lock().await;
         let statuses = match self.backend.status().await {
-            Ok(statuses) => statuses,
+            Ok(statuses) => {
+                if self.backend_down.swap(false, Ordering::SeqCst) {
+                    tracing::info!("backend reachable again");
+                }
+                statuses
+            }
             Err(error) => {
-                tracing::warn!(%error, "maintenance status");
+                if !self.backend_down.swap(true, Ordering::SeqCst) {
+                    tracing::warn!(%error, "maintenance status");
+                }
                 return Ok(());
             }
         };
@@ -170,13 +199,17 @@ impl<B: DownloadBackend> Inner<B> {
             let mut state = self.lock();
             let mut orphans = Vec::new();
             for hash in statuses.iter().map(|status| status.hash) {
-                if state.tracked(hash) {
-                    continue;
-                }
-                match state.access(hash) {
-                    Some(stamp) if at.since(stamp) > idle_release => orphans.push(hash),
-                    Some(_) => {}
-                    None => state.slot_mut(hash).live_access = Some(at),
+                match cache::orphan_decision(
+                    state.tracked(hash),
+                    state.access(hash),
+                    at,
+                    idle_release,
+                ) {
+                    cache::OrphanDecision::Reclaim => orphans.push(hash),
+                    cache::OrphanDecision::Observe => {
+                        state.slot_mut(hash).live_access = Some(at);
+                    }
+                    cache::OrphanDecision::Tracked | cache::OrphanDecision::Wait => {}
                 }
             }
             orphans
@@ -187,10 +220,12 @@ impl<B: DownloadBackend> Inner<B> {
             };
             let still_orphan = {
                 let state = self.lock();
-                state.entry(hash).is_none()
-                    && state
-                        .access(hash)
-                        .is_some_and(|stamp| at.since(stamp) > idle_release)
+                cache::orphan_decision(
+                    state.entry(hash).is_some(),
+                    state.access(hash),
+                    at,
+                    idle_release,
+                ) == cache::OrphanDecision::Reclaim
             };
             if !still_orphan {
                 drop(gate);

@@ -85,6 +85,8 @@ struct Inner<B: DownloadBackend> {
     prefetch_wake: Notify,
     shutdown: watch::Sender<bool>,
     closing: AtomicBool,
+    maintenance_running: AtomicBool,
+    backend_down: AtomicBool,
     tasks: Mutex<JoinSet<()>>,
 }
 
@@ -97,9 +99,33 @@ struct Slot {
     direct_access: Option<Timestamp>,
     ensure: Option<Arc<Ensure>>,
     eviction: Option<Arc<Notify>>,
-    layout: Option<TorrentLayout>,
-    verifying: bool,
+    phase: SlotPhase,
     files: HashMap<FileIdx, u32>,
+}
+
+#[derive(Default)]
+enum SlotPhase {
+    #[default]
+    Unknown,
+    Verifying(TorrentLayout),
+    Ready(TorrentLayout),
+}
+
+impl SlotPhase {
+    fn layout(&self) -> Option<&TorrentLayout> {
+        match self {
+            Self::Unknown => None,
+            Self::Verifying(layout) | Self::Ready(layout) => Some(layout),
+        }
+    }
+
+    fn phase(&self) -> Option<TorrentPhase> {
+        match self {
+            Self::Unknown => None,
+            Self::Verifying(_) => Some(TorrentPhase::Verifying),
+            Self::Ready(_) => Some(TorrentPhase::Ready),
+        }
+    }
 }
 
 impl Slot {
@@ -125,8 +151,7 @@ impl Slot {
     }
 
     fn forget_ready(&mut self) {
-        self.layout = None;
-        self.verifying = false;
+        self.phase = SlotPhase::Unknown;
         self.live_access = None;
     }
 
@@ -139,8 +164,7 @@ impl Slot {
         !self.tracked()
             && self.live_access.is_none()
             && self.direct_access.is_none()
-            && self.layout.is_none()
-            && !self.verifying
+            && matches!(self.phase, SlotPhase::Unknown)
             && self.files.is_empty()
     }
 }
@@ -325,10 +349,12 @@ impl EvictionGate {
     fn close(live: Arc<Mutex<LiveState>>, hash: InfoHash) -> Option<Self> {
         let gate = {
             let mut state = lock(&live);
-            if state
-                .slot(hash)
-                .is_some_and(|slot| slot.ensure.is_some() || slot.readers > 0 || slot.pending > 0)
-            {
+            if state.slot(hash).is_some_and(|slot| {
+                slot.eviction.is_some()
+                    || slot.ensure.is_some()
+                    || slot.readers > 0
+                    || slot.pending > 0
+            }) {
                 return None;
             }
             let gate = Arc::new(Notify::new());
@@ -461,15 +487,6 @@ fn protect(state: &LiveState) -> Protected {
     }
 }
 
-fn failure_text(progress: &FileProgress) -> Option<String> {
-    match progress {
-        FileProgress::Downloading | FileProgress::Complete => None,
-        FileProgress::Failed(FileFailure::MetadataTimeout) => Some("metadataTimeout".to_string()),
-        FileProgress::Failed(FileFailure::NoDisk) => Some("noDisk".to_string()),
-        FileProgress::Failed(FileFailure::Backend(message)) => Some(message.clone()),
-    }
-}
-
 fn failure_token(error: &ServiceError) -> String {
     let token = match error {
         ServiceError::NotFound => "notFound",
@@ -530,14 +547,11 @@ fn peer_hints(descriptor: &PlayDescriptor) -> PeerHints {
 }
 
 fn intent_for(state: &LiveState, key: FileKey, meaningful: bool) -> Intent {
-    if meaningful {
-        return Intent::Playback;
-    }
-    state
+    let current = state
         .entry(key.hash)
         .and_then(|entry| entry.file(key.idx))
-        .map(|file| file.intent.clone())
-        .unwrap_or(Intent::Playback)
+        .map(|file| &file.intent);
+    cache::promoted_intent(current, meaningful)
 }
 
 fn put_entry(state: &mut LiveState, entry: TorrentEntry) {
@@ -735,6 +749,8 @@ impl<B: DownloadBackend> Inner<B> {
             prefetch_wake: Notify::new(),
             shutdown,
             closing: AtomicBool::new(false),
+            maintenance_running: AtomicBool::new(false),
+            backend_down: AtomicBool::new(false),
             tasks: Mutex::new(JoinSet::new()),
         });
         for action in cache::on_startup(&entries, active_cursor.as_ref()) {
@@ -916,7 +932,7 @@ impl<B: DownloadBackend> Inner<B> {
             if state.paused(hash) {
                 return Err(ServiceError::Paused);
             }
-            if let Some(layout) = slot.and_then(|slot| slot.layout.clone()) {
+            if let Some(layout) = slot.and_then(|slot| slot.phase.layout().cloned()) {
                 return Ok(Ready {
                     reference: BackendRef::new(hash),
                     layout,
@@ -1043,8 +1059,11 @@ impl<B: DownloadBackend> Inner<B> {
         {
             let mut state = self.lock();
             let slot = state.slot_mut(hash);
-            slot.layout = Some(layout.clone());
-            slot.verifying = verifying;
+            slot.phase = if verifying {
+                SlotPhase::Verifying(layout.clone())
+            } else {
+                SlotPhase::Ready(layout.clone())
+            };
         }
         Ok(Ready { reference, layout })
     }
@@ -1286,9 +1305,7 @@ impl<B: DownloadBackend> Inner<B> {
         let _mutation = self.mutation.lock().await;
         self.update_file(key, |file| {
             file.last_access = now();
-            if !preserve_intent {
-                file.intent = Intent::Playback;
-            }
+            file.intent = cache::promoted_intent(Some(&file.intent), !preserve_intent);
         })
         .await
     }
@@ -1516,8 +1533,7 @@ impl<B: DownloadBackend> Inner<B> {
                 state.order.retain(|existing| *existing != hash);
                 if let Some(slot) = state.slots.get_mut(&hash) {
                     slot.entry = None;
-                    slot.layout = None;
-                    slot.verifying = false;
+                    slot.phase = SlotPhase::Unknown;
                     slot.live_access = None;
                     slot.direct_access = None;
                     slot.files.clear();
@@ -1570,8 +1586,7 @@ impl<B: DownloadBackend> Inner<B> {
                     state.order.retain(|hash| *hash != key.hash);
                     if let Some(slot) = state.slots.get_mut(&key.hash) {
                         slot.entry = None;
-                        slot.layout = None;
-                        slot.verifying = false;
+                        slot.phase = SlotPhase::Unknown;
                         slot.live_access = None;
                         slot.direct_access = None;
                         slot.files.remove(&key.idx);
@@ -1709,6 +1724,20 @@ impl<B: DownloadBackend> Inner<B> {
     }
 
     async fn evict(self: &Arc<Self>, hash: InfoHash) -> Result<(), ServiceError> {
+        {
+            let state = self.lock();
+            if state.entry(hash).is_none() {
+                return Err(ServiceError::NotFound);
+            }
+            if self.maintenance_running.load(Ordering::SeqCst)
+                || state
+                    .slot(hash)
+                    .is_some_and(|slot| slot.eviction.is_some() || slot.ensure.is_some())
+                || state.busy(hash)
+            {
+                return Err(ServiceError::EvictBusy);
+            }
+        }
         let inner = self.clone();
         self.detached(async move { inner.evict_locked_pub(hash).await })
             .await
@@ -1724,21 +1753,19 @@ impl<B: DownloadBackend> Inner<B> {
     }
 
     async fn downloads(&self) -> Vec<DownloadItem> {
-        let entries: Vec<(TorrentEntry, DownloadStatus)> = {
+        let entries: Vec<(TorrentEntry, TorrentPhase)> = {
             let state = self.lock();
             entries_snapshot(&state)
                 .into_iter()
                 .map(|entry| {
-                    let slot = state.slot(entry.hash());
-                    let phase = if slot.is_some_and(|slot| slot.verifying) {
-                        DownloadStatus::Verifying
-                    } else if slot
-                        .is_some_and(|slot| slot.ensure.is_some() && slot.layout.is_none())
-                    {
-                        DownloadStatus::Metadata
-                    } else {
-                        DownloadStatus::Downloading
-                    };
+                    let phase = state
+                        .slot(entry.hash())
+                        .and_then(|slot| {
+                            slot.phase
+                                .phase()
+                                .or_else(|| slot.ensure.is_some().then_some(TorrentPhase::Metadata))
+                        })
+                        .unwrap_or(TorrentPhase::Ready);
                     (entry, phase)
                 })
                 .collect()
@@ -1748,7 +1775,6 @@ impl<B: DownloadBackend> Inner<B> {
         for (entry, phase) in &entries {
             let hash = entry.hash();
             let backend_status = statuses.iter().find(|status| status.hash == hash);
-            let is_paused = entry.run() == RunState::Paused;
             for file in entry.files() {
                 let backend_file = backend_status.and_then(|status| {
                     status
@@ -1756,56 +1782,31 @@ impl<B: DownloadBackend> Inner<B> {
                         .iter()
                         .find(|candidate| candidate.key.idx == file.idx)
                 });
-                let done = backend_file.is_some_and(|candidate| candidate.done);
-                let complete = file.progress == FileProgress::Complete;
-                let download_status = if is_paused {
-                    DownloadStatus::Paused
-                } else if complete {
-                    DownloadStatus::Complete
-                } else if matches!(phase, DownloadStatus::Metadata | DownloadStatus::Verifying) {
-                    *phase
-                } else if done {
-                    DownloadStatus::Complete
-                } else if matches!(file.progress, FileProgress::Failed(_)) {
-                    DownloadStatus::Error
-                } else {
-                    DownloadStatus::Downloading
-                };
-                let downloaded = if is_paused && !complete {
-                    file.paused_downloaded.get()
-                } else if done || complete {
-                    file.len.get()
-                } else {
-                    backend_file.map_or(0, |candidate| candidate.downloaded)
-                };
-                let error = match download_status {
-                    DownloadStatus::Metadata | DownloadStatus::Verifying => None,
-                    _ => failure_text(&file.progress),
-                };
+                let view = cache::download_view(cache::DownloadInputs {
+                    run: entry.run(),
+                    progress: &file.progress,
+                    len: file.len,
+                    paused_downloaded: file.paused_downloaded,
+                    phase: *phase,
+                    backend: backend_status,
+                    file: backend_file,
+                });
                 items.push(DownloadItem {
                     info_hash: hash,
-                    paused: is_paused,
+                    paused: entry.run() == RunState::Paused,
                     filename: display_name(file),
-                    status: download_status,
+                    status: view.status,
                     prefetch: matches!(file.intent, Intent::Prefetch { .. }),
                     bytes: file.len.get(),
-                    downloaded,
-                    progress: downloaded as f64 / file.len.get() as f64,
-                    peers: if is_paused {
-                        0
-                    } else {
-                        backend_status.map_or(0, |status| status.peers)
-                    },
-                    speed: if is_paused {
-                        0
-                    } else {
-                        backend_status.map_or(0, |status| status.speed)
-                    },
+                    downloaded: view.downloaded,
+                    progress: view.progress,
+                    peers: view.peers,
+                    speed: view.speed,
                     path: self
                         .cache_dir()
                         .join(hash.to_string())
                         .join(file.path.as_path()),
-                    error,
+                    error: view.error,
                 });
             }
         }
@@ -1925,16 +1926,7 @@ pub struct DownloadItem {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DownloadStatus {
-    Paused,
-    Complete,
-    Metadata,
-    Verifying,
-    Downloading,
-    Error,
-}
+pub use crate::core::cache::DownloadStatus;
 
 pub struct SourceInfo {
     pub id: Option<SourceId>,
