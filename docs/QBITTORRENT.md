@@ -68,8 +68,9 @@ called out in place.
   `401 Unauthorized` means failed login or a CSRF/origin mismatch, not an
   expired session.
 - `GET /api/v2/app/version` (`v5.3.1`) and `/api/v2/app/buildInfo` (JSON) are
-  useful for logging. Use `webapiVersion` to choose `start`/`stop` (5.x) or
-  `resume`/`pause` (4.x); in 5.3.1 `/torrents/pause` and `/torrents/resume`
+  useful for logging. Use `/app/version` to choose `start`/`stop` (5.x) or
+  `resume`/`pause` (4.x): `webapiVersion` is `2.16.2` on 5.3.1 and does not
+  identify the app major. In 5.3.1 `/torrents/pause` and `/torrents/resume`
   return `404 Endpoint does not exist`.
 
 ## 3. Mapping the trait
@@ -143,7 +144,8 @@ out, and `GET /torrents/webseeds` returns `[{"url": ...}]`.
 - **What the adapter does about those settings:** every add sends
   `useDownloadPath=false`, `ratioLimit=-1`, `seedingTimeLimit=-1` and
   `inactiveSeedingTimeLimit=-1` (no limit; L3 asserts qBittorrent reports them
-  back). `locate` returns `<path>` if it exists and otherwise `<path>.!qB`, and
+  back). `locate` returns `<path>` if it exists, otherwise `<path>.!qB` if
+  that exists, otherwise `<path>` again, and
   the read loop locates again if the file is renamed on completion.
   Preallocation is harmless because readability comes from piece states, never
   from file size.
