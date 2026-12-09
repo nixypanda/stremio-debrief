@@ -2059,25 +2059,32 @@ impl<B: DownloadBackend> Inner<B> {
                 .collect()
         };
         let orphans: Vec<InfoHash> = {
-            let state = self.lock();
-            statuses
-                .iter()
-                .map(|status| status.hash)
-                .filter(|hash| !state.entries.contains_key(hash))
-                .filter(|hash| !state.ensures.contains_key(hash))
-                .filter(|hash| state.readers.get(hash).copied().unwrap_or(0) == 0)
-                .filter(|hash| state.pending.get(hash).copied().unwrap_or(0) == 0)
-                .filter(|hash| !state.evictions.contains_key(hash))
-                .filter(|hash| {
-                    let stamp = match (state.live_access.get(hash), state.direct_access.get(hash)) {
-                        (Some(live), Some(direct)) => Some((*live).max(*direct)),
-                        (Some(live), None) => Some(*live),
-                        (None, Some(direct)) => Some(*direct),
-                        (None, None) => None,
-                    };
-                    stamp.is_none_or(|stamp| at.since(stamp) > idle_release)
-                })
-                .collect()
+            let mut state = self.lock();
+            let mut orphans = Vec::new();
+            for hash in statuses.iter().map(|status| status.hash) {
+                if state.entries.contains_key(&hash)
+                    || state.ensures.contains_key(&hash)
+                    || state.readers.get(&hash).copied().unwrap_or(0) > 0
+                    || state.pending.get(&hash).copied().unwrap_or(0) > 0
+                    || state.evictions.contains_key(&hash)
+                {
+                    continue;
+                }
+                let stamp = match (state.live_access.get(&hash), state.direct_access.get(&hash)) {
+                    (Some(live), Some(direct)) => Some((*live).max(*direct)),
+                    (Some(live), None) => Some(*live),
+                    (None, Some(direct)) => Some(*direct),
+                    (None, None) => None,
+                };
+                match stamp {
+                    Some(stamp) if at.since(stamp) > idle_release => orphans.push(hash),
+                    Some(_) => {}
+                    None => {
+                        state.live_access.insert(hash, at);
+                    }
+                }
+            }
+            orphans
         };
         for hash in orphans {
             let still_orphan = {
