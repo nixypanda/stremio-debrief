@@ -31,6 +31,7 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [
     pkg-config
+    rustPlatform.bindgenHook
   ];
   buildInputs = [
     aws-lc
