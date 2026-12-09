@@ -4,6 +4,7 @@
   rustPlatform,
   pkg-config,
   aws-lc,
+  cacert,
   sqlite,
 }:
 
@@ -37,6 +38,9 @@ rustPlatform.buildRustPackage {
     aws-lc
     sqlite
   ];
+
+  nativeCheckInputs = [ cacert ];
+  SSL_CERT_FILE = "${cacert}/etc/ssl/certs/ca-bundle.crt";
 
   AWS_LC_SYS_SYSTEM_DIR = "${aws-lc-system}";
 
