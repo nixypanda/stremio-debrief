@@ -7,49 +7,15 @@ use stremio_debrief::core::Timestamp;
 use stremio_debrief::core::cache::{
     ByteSize, CachedFile, FileProgress, Intent, Origin, PeerHints, RunState, TorrentEntry,
 };
-use stremio_debrief::core::stremio::{ContentRef, PlayDescriptor, SourceId, StremioType};
-use stremio_debrief::core::torrent::{
-    ByteLen, FileChoice, FileIdx, InfoHash, MediaType, RelPath, TorrentRef,
-};
+
+use stremio_debrief::core::torrent::{ByteLen, FileChoice, FileIdx, InfoHash, MediaType, RelPath};
 use stremio_debrief::service::DownloadStatus;
 
-use super::support::fake_backend::{FakeMethod, SeedTorrent};
-use super::support::server::{TestConfig, TestSeed, TestServer, eventually};
-use super::support::torrent_builder::{BuiltTorrent, TorrentBuilder, content};
-
-fn origin(kind: &str, id: &str) -> Origin {
-    Origin {
-        content: ContentRef {
-            kind: StremioType::parse(kind).unwrap(),
-            id: id.parse().unwrap(),
-        },
-        source: SourceId::new("test"),
-    }
-}
-
-fn descriptor(hash: InfoHash, choice: FileChoice, kind: &str, id: &str) -> PlayDescriptor {
-    PlayDescriptor {
-        torrent: TorrentRef {
-            hash,
-            choice,
-            trackers: Vec::new(),
-            web_seeds: Vec::new(),
-            private: false,
-            filename_hint: None,
-        },
-        origin: origin(kind, id),
-    }
-}
-
-fn seed_built(server: &TestServer, built: &BuiltTorrent) -> InfoHash {
-    server.fake().seed(SeedTorrent {
-        torrent: built.bytes.clone(),
-        files: built.files.clone(),
-        trackers: Vec::new(),
-        web_seeds: Vec::new(),
-        private: false,
-    })
-}
+use super::support::fake_backend::FakeMethod;
+use super::support::server::{
+    TestConfig, TestSeed, TestServer, descriptor, eventually, origin, seed_built,
+};
+use super::support::torrent_builder::{TorrentBuilder, content};
 
 fn seeded_entry(
     hash: InfoHash,

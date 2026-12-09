@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,14 +5,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::header::RANGE;
 use serde_json::Value;
 use stremio_debrief::addons::Addons;
 use stremio_debrief::config::Config;
-use stremio_debrief::core::cache::TorrentEntry;
+use stremio_debrief::core::cache::{Origin, TorrentEntry};
 use stremio_debrief::core::prefetch::PlaybackCursor;
-use stremio_debrief::core::stremio::{PlayDescriptor, PlayKey, encode_uri_component};
-use stremio_debrief::core::torrent::{InfoHash, RelPath};
+use stremio_debrief::core::stremio::{
+    ContentId, ContentRef, PlayDescriptor, PlayKey, SourceId, StremioType, encode_uri_component,
+};
+use stremio_debrief::core::torrent::{FileChoice, FileIdx, InfoHash, RelPath, TorrentRef};
 use stremio_debrief::http::router;
 use stremio_debrief::service::{Debrief, DownloadItem, FreeSpace, Statvfs};
 use stremio_debrief::store::Store;
@@ -23,7 +22,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use super::fake_backend::{FakeBackend, FakeHandle};
+use super::fake_backend::{FakeBackend, FakeHandle, SeedTorrent};
 use super::mock_addon::MockAddon;
 use super::torrent_builder::BuiltTorrent;
 
@@ -196,10 +195,6 @@ impl TestServer {
         &self.base_url
     }
 
-    pub fn token(&self) -> &str {
-        &self.config.token
-    }
-
     pub fn url(&self, path: &str) -> String {
         format!(
             "{}/{}/{}",
@@ -224,10 +219,6 @@ impl TestServer {
 
     pub fn key(&self) -> PlayKey {
         PlayKey::new(self.config.token.as_bytes().to_vec())
-    }
-
-    pub fn backend(&self) -> &FakeBackend {
-        &self.fake
     }
 
     pub fn fake(&self) -> &FakeHandle {
@@ -274,23 +265,6 @@ impl TestServer {
     pub async fn get(&self, path: &str) -> reqwest::Response {
         self.client
             .get(self.url(path))
-            .send()
-            .await
-            .expect("the server answers")
-    }
-
-    pub async fn head(&self, path: &str) -> reqwest::Response {
-        self.client
-            .head(self.url(path))
-            .send()
-            .await
-            .expect("the server answers")
-    }
-
-    pub async fn get_range(&self, path: &str, range: &str) -> reqwest::Response {
-        self.client
-            .get(self.url(path))
-            .header(RANGE, range)
             .send()
             .await
             .expect("the server answers")
@@ -399,6 +373,92 @@ fn raw_config(
         "maintenanceIntervalMs": config.maintenance_interval_ms,
         "backend": { "kind": "qbittorrent", "url": "http://127.0.0.1:1" }
     })
+}
+
+pub fn hash(tag: u8) -> InfoHash {
+    format!("{tag:02x}").repeat(20).parse().unwrap()
+}
+
+pub fn descriptor_for_file(hash: InfoHash, idx: u32, filename: &str) -> PlayDescriptor {
+    PlayDescriptor {
+        torrent: TorrentRef {
+            hash,
+            choice: FileChoice::Exact(FileIdx::new(idx)),
+            trackers: Vec::new(),
+            web_seeds: Vec::new(),
+            private: false,
+            filename_hint: Some(filename.to_string()),
+        },
+        origin: Origin {
+            content: ContentRef {
+                kind: StremioType::parse("movie").unwrap(),
+                id: "tt1234567".parse::<ContentId>().unwrap(),
+            },
+            source: SourceId::new("mock"),
+        },
+    }
+}
+
+pub fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a free loopback port");
+    listener.local_addr().expect("a bound address").port()
+}
+
+pub fn origin(kind: &str, id: &str) -> Origin {
+    Origin {
+        content: ContentRef {
+            kind: StremioType::parse(kind).unwrap(),
+            id: id.parse().unwrap(),
+        },
+        source: SourceId::new("test"),
+    }
+}
+
+pub fn descriptor(hash: InfoHash, choice: FileChoice, kind: &str, id: &str) -> PlayDescriptor {
+    PlayDescriptor {
+        torrent: stremio_debrief::core::torrent::TorrentRef {
+            hash,
+            choice,
+            trackers: Vec::new(),
+            web_seeds: Vec::new(),
+            private: false,
+            filename_hint: None,
+        },
+        origin: origin(kind, id),
+    }
+}
+
+pub fn seed_of(built: &BuiltTorrent) -> SeedTorrent {
+    SeedTorrent {
+        torrent: built.bytes.clone(),
+        files: built.files.clone(),
+    }
+}
+
+pub fn seed_built(server: &TestServer, built: &BuiltTorrent) -> InfoHash {
+    server.fake().seed(seed_of(built))
+}
+
+pub async fn first_stream_url(server: &TestServer, id: &str) -> String {
+    let path = format!("stream/series/{}.json", encode_uri_component(id));
+    let response = server.get(&path).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    body["streams"][0]["url"].as_str().unwrap().to_string()
+}
+
+pub async fn assert_absent<T, F, Fut, P>(what: &str, mut probe: F, mut bad: P)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = T>,
+    P: FnMut(&T) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    while tokio::time::Instant::now() < deadline {
+        let value = probe().await;
+        assert!(!bad(&value), "{what} appeared too early");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 pub async fn eventually<T, F, Fut, P>(what: &str, mut probe: F, mut ok: P) -> T

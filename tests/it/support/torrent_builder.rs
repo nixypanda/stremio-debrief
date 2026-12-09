@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 
 use sha1::{Digest, Sha1};
@@ -79,7 +77,6 @@ pub struct BuiltTorrent {
     pub bytes: Vec<u8>,
     pub hash: InfoHash,
     pub name: String,
-    pub piece_len: u64,
     pub files: Vec<(String, Vec<u8>)>,
 }
 
@@ -227,7 +224,6 @@ impl TorrentBuilder {
             bytes,
             hash,
             name: self.name,
-            piece_len: self.piece_len,
             files,
         }
     }

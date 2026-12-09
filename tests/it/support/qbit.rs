@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -7,103 +5,24 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
 use axum::response::Response;
 use serde_json::Value;
 use tempfile::TempDir;
 use url::Url;
 
-use super::web_seed::RecordedRequest;
+use super::server::free_port;
+use super::{Body, RecordedRequest, Reply};
 
-#[derive(Clone, Debug)]
-pub enum ReplyBody {
-    Json(Value),
-    Bytes {
-        content_type: String,
-        bytes: Vec<u8>,
-    },
-    Empty,
-}
-
-#[derive(Clone, Debug)]
-pub struct Reply {
-    status: u16,
-    body: ReplyBody,
-    headers: Vec<(String, String)>,
-}
-
-impl Reply {
-    pub fn json(value: Value) -> Self {
-        Self {
-            status: 200,
-            body: ReplyBody::Json(value),
-            headers: Vec::new(),
-        }
-    }
-
-    pub fn status(status: u16) -> Self {
-        Self {
-            status,
-            body: ReplyBody::Empty,
-            headers: Vec::new(),
-        }
-    }
-
-    pub fn bytes(content_type: &str, bytes: Vec<u8>) -> Self {
-        Self {
-            status: 200,
-            body: ReplyBody::Bytes {
-                content_type: content_type.to_string(),
-                bytes,
-            },
-            headers: Vec::new(),
-        }
-    }
-
-    pub fn empty() -> Self {
-        Self::status(200)
-    }
-
-    pub fn header(mut self, name: &str, value: &str) -> Self {
-        self.headers.push((name.to_string(), value.to_string()));
-        self
-    }
-
-    fn without_files(mut self) -> Self {
-        if let ReplyBody::Json(Value::Array(entries)) = &mut self.body {
-            for entry in entries {
-                if let Value::Object(entry) = entry {
-                    entry.remove("files");
-                }
+fn without_files(mut reply: Reply) -> Reply {
+    if let Body::Json(Value::Array(entries)) = &mut reply.body {
+        for entry in entries {
+            if let Value::Object(entry) = entry {
+                entry.remove("files");
             }
         }
-        self
     }
-
-    fn into_response(self) -> Response {
-        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let mut response = Response::builder().status(status);
-        for (name, value) in &self.headers {
-            response = response.header(name, value);
-        }
-        let body = match self.body {
-            ReplyBody::Json(value) => {
-                response = response.header(header::CONTENT_TYPE, "application/json");
-                Body::from(serde_json::to_vec(&value).expect("serializable JSON"))
-            }
-            ReplyBody::Bytes {
-                content_type,
-                bytes,
-            } => {
-                response = response.header(header::CONTENT_TYPE, content_type);
-                Body::from(bytes)
-            }
-            ReplyBody::Empty => Body::empty(),
-        };
-        response.body(body).expect("a valid response")
-    }
+    reply
 }
 
 struct WebUiState {
@@ -207,23 +126,17 @@ async fn handle(State(state): State<Arc<WebUiState>>, request: Request) -> Respo
         .as_deref()
         .is_some_and(|query| query.split('&').any(|pair| pair == "includeFiles=true"));
     if path == "/api/v2/torrents/info" && !include_files {
-        reply = reply.without_files();
+        reply = without_files(reply);
     }
     reply.into_response()
 }
 
 pub struct QbitProcess {
-    dir: TempDir,
+    _dir: TempDir,
     child: Option<Child>,
     url: Url,
     cache_dir: PathBuf,
     torrent_port: u16,
-    config_path: PathBuf,
-}
-
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a free loopback port");
-    listener.local_addr().expect("a bound address").port()
 }
 
 impl QbitProcess {
@@ -277,12 +190,11 @@ impl QbitProcess {
             .expect("qbittorrent-nox in PATH (run inside nix develop)");
         let url = Url::parse(&format!("http://127.0.0.1:{webui_port}/")).expect("a valid URL");
         let mut process = Self {
-            dir,
+            _dir: dir,
             child: Some(child),
             url,
             cache_dir,
             torrent_port,
-            config_path,
         };
         process.wait_webui().await;
         process
@@ -327,10 +239,6 @@ impl QbitProcess {
 
     pub fn torrent_port(&self) -> u16 {
         self.torrent_port
-    }
-
-    pub fn config_path(&self) -> &Path {
-        &self.config_path
     }
 
     pub async fn preferences(&self) -> Value {

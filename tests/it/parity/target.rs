@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -18,6 +17,7 @@ use stremio_debrief::core::torrent::{
 };
 
 use crate::support::qbit::QbitProcess;
+use crate::support::server::free_port;
 use crate::support::torrent_builder::BuiltTorrent;
 
 pub const TOKEN: &str = "parity-token-0123456789abcdef";
@@ -201,11 +201,6 @@ pub trait Target {
             .await
             .expect("the target answers")
     }
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a free loopback port");
-    listener.local_addr().expect("a bound address").port()
 }
 
 fn config_json(

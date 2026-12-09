@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,53 +6,9 @@ use std::time::Duration;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
 use url::Url;
 
-#[derive(Clone)]
-pub struct Gate {
-    state: Arc<watch::Sender<bool>>,
-}
-
-impl Gate {
-    pub fn new() -> Self {
-        let (state, _) = watch::channel(false);
-        Self {
-            state: Arc::new(state),
-        }
-    }
-
-    pub fn open(&self) {
-        self.state.send_replace(true);
-    }
-
-    pub fn is_open(&self) -> bool {
-        *self.state.borrow()
-    }
-
-    pub async fn wait(&self) {
-        let mut receiver = self.state.subscribe();
-        if *receiver.borrow() {
-            return;
-        }
-        let _ = receiver.changed().await;
-    }
-}
-
-impl Default for Gate {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct RecordedRequest {
-    pub method: Method,
-    pub path: String,
-    pub query: Option<String>,
-    pub headers: HeaderMap,
-    pub body: Vec<u8>,
-}
+use super::{Gate, RecordedRequest};
 
 struct WebSeedState {
     files: HashMap<String, Arc<Vec<u8>>>,

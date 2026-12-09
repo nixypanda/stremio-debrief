@@ -1,11 +1,8 @@
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use stremio_debrief::backend::{
     BackendError, BackendFileStatus, BackendRef, BackendTorrentStatus, Capabilities,
@@ -15,45 +12,13 @@ use stremio_debrief::core::torrent::{
     Availability, ChosenFile, FileChoice, FileIdx, FileKey, InfoHash, PieceMap, RangeRequest,
     RelPath, TorrentLayout, TorrentRef,
 };
-use tokio::sync::watch;
 
-#[derive(Clone)]
-pub struct Gate {
-    tx: watch::Sender<bool>,
-}
-
-impl Gate {
-    pub fn closed() -> Self {
-        let (tx, _) = watch::channel(false);
-        Self { tx }
-    }
-
-    pub fn open() -> Self {
-        let (tx, _) = watch::channel(true);
-        Self { tx }
-    }
-
-    pub fn release(&self) {
-        self.tx.send_replace(true);
-    }
-
-    pub fn is_open(&self) -> bool {
-        *self.tx.borrow()
-    }
-
-    pub async fn wait(&self) {
-        let mut rx = self.tx.subscribe();
-        let _ = rx.wait_for(|open| *open).await;
-    }
-}
+use super::Gate;
 
 #[derive(Clone)]
 pub struct SeedTorrent {
     pub torrent: Vec<u8>,
     pub files: Vec<(String, Vec<u8>)>,
-    pub trackers: Vec<String>,
-    pub web_seeds: Vec<String>,
-    pub private: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,7 +59,6 @@ struct Torrent {
     progress: HashMap<FileIdx, (u64, bool)>,
     stopped: bool,
     checking: bool,
-    opaque: Option<bool>,
     incomplete_ext: bool,
     peers: u32,
     speed: u64,
@@ -137,7 +101,6 @@ impl Torrent {
             progress: HashMap::new(),
             stopped: false,
             checking: false,
-            opaque: None,
             incomplete_ext: false,
             peers: 0,
             speed: 0,
@@ -332,7 +295,6 @@ fn piece_ends(f: &ChosenFile) -> Vec<(u32, u64)> {
 
 #[derive(Default)]
 struct Holds {
-    ensure: HashMap<InfoHash, Gate>,
     select: HashMap<InfoHash, Gate>,
     availability: HashMap<InfoHash, Gate>,
     stop: HashMap<InfoHash, Gate>,
@@ -342,8 +304,6 @@ struct Holds {
 #[derive(Default)]
 struct HashFailures {
     ensure: HashMap<InfoHash, BackendError>,
-    availability: HashMap<InfoHash, BackendError>,
-    locate: HashMap<InfoHash, BackendError>,
 }
 
 struct Inner {
@@ -361,8 +321,6 @@ struct Inner {
     hash_failures: Mutex<HashFailures>,
     holds: Mutex<Holds>,
     piece_gates: Mutex<HashMap<InfoHash, Gate>>,
-    stop_latency: Mutex<Option<Gate>>,
-    remove_latency: Mutex<Option<Gate>>,
 }
 
 impl Inner {
@@ -386,8 +344,6 @@ impl Inner {
             hash_failures: Mutex::new(HashFailures::default()),
             holds: Mutex::new(Holds::default()),
             piece_gates: Mutex::new(HashMap::new()),
-            stop_latency: Mutex::new(None),
-            remove_latency: Mutex::new(None),
         }
     }
 }
@@ -413,16 +369,6 @@ impl FakeBackend {
         FakeHandle {
             inner: self.inner.clone(),
         }
-    }
-
-    pub fn capabilities(self, capabilities: Capabilities) -> Self {
-        *self.inner.capabilities.lock().unwrap() = capabilities;
-        self
-    }
-
-    pub fn auto_complete(self, enabled: bool) -> Self {
-        self.inner.auto_complete.store(enabled, Ordering::SeqCst);
-        self
     }
 
     fn record(&self, method: FakeMethod, hash: Option<InfoHash>) {
@@ -460,17 +406,6 @@ impl FakeBackend {
             .remove(&t.hash)
         {
             return Err(error);
-        }
-        let gate = self
-            .inner
-            .holds
-            .lock()
-            .unwrap()
-            .ensure
-            .get(&t.hash)
-            .cloned();
-        if let Some(gate) = gate {
-            gate.wait().await;
         }
         let mut torrents = self.inner.torrents.lock().unwrap();
         if torrents.contains_key(&t.hash) {
@@ -607,25 +542,12 @@ impl FakeBackend {
         if let Some(gate) = gate {
             gate.wait().await;
         }
-        if let Some(error) = self
-            .inner
-            .hash_failures
-            .lock()
-            .unwrap()
-            .availability
-            .remove(&hash)
-        {
-            return Err(error);
-        }
         let piece_map = self.inner.capabilities.lock().unwrap().piece_map;
         let torrents = self.inner.torrents.lock().unwrap();
         let torrent = torrents.get(&hash).ok_or(BackendError::NotFound)?;
         let len = f.len().get();
         let released = torrent.released.get(&f.idx).copied().unwrap_or(0);
         let done = torrent.completed.contains(&f.idx) || released >= len;
-        if let Some(done) = torrent.opaque {
-            return Ok(Availability::Opaque { done });
-        }
         if !piece_map {
             return Ok(Availability::Opaque { done });
         }
@@ -652,16 +574,6 @@ impl FakeBackend {
             return Err(error);
         }
         let hash = hash.ok_or(BackendError::NotFound)?;
-        if let Some(error) = self
-            .inner
-            .hash_failures
-            .lock()
-            .unwrap()
-            .locate
-            .remove(&hash)
-        {
-            return Err(error);
-        }
         let torrents = self.inner.torrents.lock().unwrap();
         let torrent = torrents.get(&hash).ok_or(BackendError::NotFound)?;
         let path = self
@@ -708,10 +620,6 @@ impl FakeBackend {
         if let Some(gate) = gate {
             gate.wait().await;
         }
-        let latency = self.inner.stop_latency.lock().unwrap().clone();
-        if let Some(gate) = latency {
-            gate.wait().await;
-        }
         let mut torrents = self.inner.torrents.lock().unwrap();
         let torrent = torrents.get_mut(&hash).ok_or(BackendError::NotFound)?;
         torrent.stopped = true;
@@ -727,10 +635,6 @@ impl FakeBackend {
         let hash = hash.ok_or(BackendError::NotFound)?;
         let gate = self.inner.holds.lock().unwrap().remove.get(&hash).cloned();
         if let Some(gate) = gate {
-            gate.wait().await;
-        }
-        let latency = self.inner.remove_latency.lock().unwrap().clone();
-        if let Some(gate) = latency {
             gate.wait().await;
         }
         let mut torrents = self.inner.torrents.lock().unwrap();
@@ -791,18 +695,6 @@ impl FakeHandle {
         hash
     }
 
-    pub fn register(&self, torrent: Vec<u8>, files: Vec<(String, Vec<u8>)>) -> InfoHash {
-        let meta = stremio_debrief::core::torrent::parse_torrent_file(&torrent)
-            .expect("register torrent parses");
-        self.seed(SeedTorrent {
-            torrent,
-            files,
-            trackers: meta.trackers.iter().map(|t| t.url().to_string()).collect(),
-            web_seeds: meta.web_seeds.iter().map(|w| w.url().to_string()).collect(),
-            private: meta.private,
-        })
-    }
-
     pub fn register_without_metadata(
         &self,
         hash: InfoHash,
@@ -822,15 +714,6 @@ impl FakeHandle {
         let mut torrent = Torrent::new(hash, Some(layout), None, false);
         torrent.content = files;
         self.inner.torrents.lock().unwrap().insert(hash, torrent);
-    }
-
-    pub fn seed_metadata_only(&self, hash: InfoHash) {
-        let mut torrents = self.inner.torrents.lock().unwrap();
-        let torrent = torrents
-            .get_mut(&hash)
-            .expect("seed_metadata_only needs a seeded torrent");
-        torrent.torrent = None;
-        torrent.metadata_open = true;
     }
 
     pub fn hold_metadata(&self, hash: InfoHash) {
@@ -873,7 +756,7 @@ impl FakeHandle {
     }
 
     pub fn gate_pieces(&self, hash: InfoHash) -> Gate {
-        let gate = Gate::closed();
+        let gate = Gate::new();
         self.inner
             .piece_gates
             .lock()
@@ -888,7 +771,7 @@ impl FakeHandle {
 
     pub fn release_pieces(&self, hash: InfoHash) {
         if let Some(gate) = self.inner.piece_gates.lock().unwrap().get(&hash) {
-            gate.release();
+            gate.open();
         }
     }
 
@@ -971,19 +854,6 @@ impl FakeHandle {
         torrent.completed.insert(idx);
     }
 
-    pub fn complete_all(&self, hash: InfoHash) {
-        let indices = {
-            let torrents = self.inner.torrents.lock().unwrap();
-            match torrents.get(&hash) {
-                Some(torrent) => torrent.selected.clone(),
-                None => return,
-            }
-        };
-        for idx in indices {
-            self.complete_file(hash, idx);
-        }
-    }
-
     pub fn incomplete_ext(&self, hash: InfoHash, enabled: bool) {
         let root = self.inner.cache_dir.clone();
         if let Some(torrent) = self.inner.torrents.lock().unwrap().get_mut(&hash) {
@@ -1054,24 +924,6 @@ impl FakeHandle {
         *self.inner.all_failure.lock().unwrap() = error;
     }
 
-    pub fn fail_availability(&self, hash: InfoHash, error: BackendError) {
-        self.inner
-            .hash_failures
-            .lock()
-            .unwrap()
-            .availability
-            .insert(hash, error);
-    }
-
-    pub fn fail_locate(&self, hash: InfoHash, error: BackendError) {
-        self.inner
-            .hash_failures
-            .lock()
-            .unwrap()
-            .locate
-            .insert(hash, error);
-    }
-
     pub fn fail_ensure(&self, hash: InfoHash, error: BackendError) {
         self.inner
             .hash_failures
@@ -1089,19 +941,8 @@ impl FakeHandle {
         self.inner.torrents.lock().unwrap().remove(&hash);
     }
 
-    pub fn hold_ensure(&self, hash: InfoHash) -> Gate {
-        let gate = Gate::closed();
-        self.inner
-            .holds
-            .lock()
-            .unwrap()
-            .ensure
-            .insert(hash, gate.clone());
-        gate
-    }
-
     pub fn hold_availability(&self, hash: InfoHash) -> Gate {
-        let gate = Gate::closed();
+        let gate = Gate::new();
         self.inner
             .holds
             .lock()
@@ -1112,7 +953,7 @@ impl FakeHandle {
     }
 
     pub fn hold_select(&self, hash: InfoHash) -> Gate {
-        let gate = Gate::closed();
+        let gate = Gate::new();
         self.inner
             .holds
             .lock()
@@ -1123,7 +964,7 @@ impl FakeHandle {
     }
 
     pub fn hold_stop(&self, hash: InfoHash) -> Gate {
-        let gate = Gate::closed();
+        let gate = Gate::new();
         self.inner
             .holds
             .lock()
@@ -1134,7 +975,7 @@ impl FakeHandle {
     }
 
     pub fn hold_remove(&self, hash: InfoHash) -> Gate {
-        let gate = Gate::closed();
+        let gate = Gate::new();
         self.inner
             .holds
             .lock()
@@ -1142,28 +983,6 @@ impl FakeHandle {
             .remove
             .insert(hash, gate.clone());
         gate
-    }
-
-    pub fn set_stop_latency(&self, latency: Duration) {
-        let mut slot = self.inner.stop_latency.lock().unwrap();
-        if latency.is_zero() {
-            if let Some(gate) = slot.take() {
-                gate.release();
-            }
-        } else {
-            *slot = Some(Gate::closed());
-        }
-    }
-
-    pub fn set_remove_latency(&self, latency: Duration) {
-        let mut slot = self.inner.remove_latency.lock().unwrap();
-        if latency.is_zero() {
-            if let Some(gate) = slot.take() {
-                gate.release();
-            }
-        } else {
-            *slot = Some(Gate::closed());
-        }
     }
 
     pub fn set_file_progress(&self, hash: InfoHash, idx: FileIdx, downloaded: u64, done: bool) {
@@ -1178,21 +997,11 @@ impl FakeHandle {
         }
     }
 
-    pub fn set_opaque(&self, hash: InfoHash, done: Option<bool>) {
-        if let Some(torrent) = self.inner.torrents.lock().unwrap().get_mut(&hash) {
-            torrent.opaque = done;
-        }
-    }
-
     pub fn set_peers(&self, hash: InfoHash, peers: u32, speed: u64) {
         if let Some(torrent) = self.inner.torrents.lock().unwrap().get_mut(&hash) {
             torrent.peers = peers;
             torrent.speed = speed;
         }
-    }
-
-    pub fn set_capabilities(&self, capabilities: Capabilities) {
-        *self.inner.capabilities.lock().unwrap() = capabilities;
     }
 
     pub fn set_auto_complete(&self, enabled: bool) {
@@ -1221,10 +1030,6 @@ impl FakeHandle {
             .get(&hash)
             .map(|torrent| torrent.stopped)
             .unwrap_or(false)
-    }
-
-    pub fn is_stopped(&self, hash: InfoHash) -> bool {
-        self.stopped(hash)
     }
 
     pub fn removed(&self) -> Vec<(InfoHash, bool)> {
@@ -1328,85 +1133,6 @@ impl FakeHandle {
             .map(|torrent| torrent.deselect_history.clone())
             .unwrap_or_default()
     }
-
-    pub fn downloaded(&self, hash: InfoHash, idx: FileIdx) -> u64 {
-        self.inner
-            .torrents
-            .lock()
-            .unwrap()
-            .get(&hash)
-            .map(|torrent| torrent.downloaded(idx))
-            .unwrap_or(0)
-    }
-}
-
-macro_rules! delegate {
-    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
-        impl FakeBackend {
-            $(
-                pub fn $name(&self, $($arg: $ty),*) -> $ret {
-                    self.handle().$name($($arg),*)
-                }
-            )*
-        }
-    };
-}
-
-delegate! {
-    seed(seed: SeedTorrent) -> InfoHash;
-    register(torrent: Vec<u8>, files: Vec<(String, Vec<u8>)>) -> InfoHash;
-    register_without_metadata(hash: InfoHash, layout: TorrentLayout, content: Vec<u8>) -> ();
-    seed_metadata_only(hash: InfoHash) -> ();
-    hold_metadata(hash: InfoHash) -> ();
-    release_metadata(hash: InfoHash) -> ();
-    never_metadata(hash: InfoHash) -> ();
-    set_metadata_pending(hash: InfoHash, pending: bool) -> ();
-    metadata_polls(hash: InfoHash) -> u32;
-    gate_pieces(hash: InfoHash) -> Gate;
-    hold_pieces(hash: InfoHash) -> ();
-    release_pieces(hash: InfoHash) -> ();
-    release_bytes(hash: InfoHash, idx: FileIdx, bytes: u64) -> ();
-    arrive_pieces(hash: InfoHash, count: usize) -> ();
-    arrive_all(hash: InfoHash) -> ();
-    complete_file(hash: InfoHash, idx: FileIdx) -> ();
-    complete_all(hash: InfoHash) -> ();
-    incomplete_ext(hash: InfoHash, enabled: bool) -> ();
-    have_pieces(hash: InfoHash) -> usize;
-    fail_next(method: FakeMethod, error: BackendError) -> ();
-    fail_all(error: Option<BackendError>) -> ();
-    fail_availability(hash: InfoHash, error: BackendError) -> ();
-    fail_locate(hash: InfoHash, error: BackendError) -> ();
-    fail_ensure(hash: InfoHash, error: BackendError) -> ();
-    insert_foreign(hash: InfoHash) -> ();
-    drop_torrent(hash: InfoHash) -> ();
-    hold_ensure(hash: InfoHash) -> Gate;
-    hold_select(hash: InfoHash) -> Gate;
-    hold_stop(hash: InfoHash) -> Gate;
-    hold_remove(hash: InfoHash) -> Gate;
-    set_stop_latency(latency: Duration) -> ();
-    set_remove_latency(latency: Duration) -> ();
-    set_file_progress(hash: InfoHash, idx: FileIdx, downloaded: u64, done: bool) -> ();
-    set_checking(hash: InfoHash, checking: bool) -> ();
-    set_opaque(hash: InfoHash, done: Option<bool>) -> ();
-    set_peers(hash: InfoHash, peers: u32, speed: u64) -> ();
-    set_capabilities(capabilities: Capabilities) -> ();
-    set_auto_complete(enabled: bool) -> ();
-    ensures() -> Vec<TorrentRef>;
-    selected(hash: InfoHash) -> Vec<FileIdx>;
-    stopped(hash: InfoHash) -> bool;
-    is_stopped(hash: InfoHash) -> bool;
-    removed() -> Vec<(InfoHash, bool)>;
-    remove_calls() -> Vec<(InfoHash, bool)>;
-    exported() -> Vec<InfoHash>;
-    status_of(hash: InfoHash) -> Option<BackendTorrentStatus>;
-    files_on_disk() -> Vec<(PathBuf, u64)>;
-    calls() -> Vec<Call>;
-    call_count(method: FakeMethod) -> usize;
-    ensure_calls(hash: InfoHash) -> usize;
-    stop_calls(hash: InfoHash) -> usize;
-    select_calls(hash: InfoHash) -> Vec<Vec<FileIdx>>;
-    deselect_calls(hash: InfoHash) -> Vec<Vec<FileIdx>>;
-    downloaded(hash: InfoHash, idx: FileIdx) -> u64;
 }
 
 impl DownloadBackend for FakeBackend {

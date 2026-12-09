@@ -7,48 +7,15 @@ use stremio_debrief::core::cache::{
     TorrentEntry,
 };
 use stremio_debrief::core::stremio::{ContentId, ContentRef, SourceId, StremioType};
-use stremio_debrief::core::torrent::{ByteLen, FileChoice, FileIdx, InfoHash, MediaType, RelPath};
+use stremio_debrief::core::torrent::{ByteLen, FileIdx, InfoHash, MediaType, RelPath};
 use stremio_debrief::service::DownloadStatus;
 use stremio_debrief::store::Store;
 
-use super::support::fake_backend::SeedTorrent;
 use super::support::mock_addon::MockAddon;
-use super::support::server::{SourceSpec, TestConfig, TestSeed, TestServer, eventually};
+use super::support::server::{
+    SourceSpec, TestConfig, TestSeed, TestServer, descriptor_for_file, eventually, seed_of,
+};
 use super::support::torrent_builder::{TorrentBuilder, content};
-
-fn descriptor(
-    hash: InfoHash,
-    idx: u32,
-    filename: &str,
-) -> stremio_debrief::core::stremio::PlayDescriptor {
-    stremio_debrief::core::stremio::PlayDescriptor {
-        torrent: stremio_debrief::core::torrent::TorrentRef {
-            hash,
-            choice: FileChoice::Exact(FileIdx::new(idx)),
-            trackers: Vec::new(),
-            web_seeds: Vec::new(),
-            private: false,
-            filename_hint: Some(filename.to_string()),
-        },
-        origin: Origin {
-            content: ContentRef {
-                kind: StremioType::parse("movie").unwrap(),
-                id: "tt1234567".parse::<ContentId>().unwrap(),
-            },
-            source: SourceId::new("mock"),
-        },
-    }
-}
-
-fn seed_of(built: &super::support::torrent_builder::BuiltTorrent) -> SeedTorrent {
-    SeedTorrent {
-        torrent: built.bytes.clone(),
-        files: built.files.clone(),
-        trackers: Vec::new(),
-        web_seeds: Vec::new(),
-        private: false,
-    }
-}
 
 fn file(path: &str, len: u64, progress: FileProgress, paused_downloaded: u64) -> CachedFile {
     CachedFile {
@@ -141,8 +108,8 @@ async fn p13_pause_resume() {
     let server = TestServer::start(config.clone()).await;
     let hash = server.fake().seed(seed_of(&built));
     server.place_torrent(&built).await;
-    let first = descriptor(hash, 0, "video.mp4");
-    let second = descriptor(hash, 1, "extra.mp4");
+    let first = descriptor_for_file(hash, 0, "video.mp4");
+    let second = descriptor_for_file(hash, 1, "extra.mp4");
 
     server.fake().complete_file(hash, FileIdx::new(0));
     let playing = server
@@ -283,7 +250,7 @@ async fn p14_evict() {
     server.fake().hold_pieces(hash);
     let playing = server
         .client()
-        .get(server.play_url(&descriptor(hash, 0, "video.mp4"), None))
+        .get(server.play_url(&descriptor_for_file(hash, 0, "video.mp4"), None))
         .send()
         .await
         .unwrap();
@@ -341,7 +308,7 @@ async fn p14_evict() {
     server.fake().set_auto_complete(true);
     let probe = server
         .client()
-        .get(server.play_url(&descriptor(paused_hash, 0, "paused.mp4"), None))
+        .get(server.play_url(&descriptor_for_file(paused_hash, 0, "paused.mp4"), None))
         .header(axum::http::header::RANGE, "bytes=0-0")
         .send()
         .await

@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use axum::http::header::RANGE;
 use stremio_debrief::core::cache::Origin;
 use stremio_debrief::core::stremio::{
@@ -8,8 +6,9 @@ use stremio_debrief::core::stremio::{
 use stremio_debrief::core::torrent::{FileChoice, FileIdx, InfoHash, TorrentRef};
 use stremio_debrief::service::{DownloadItem, DownloadStatus};
 
-use super::support::fake_backend::SeedTorrent;
-use super::support::server::{SourceSpec, TestConfig, TestServer, eventually};
+use super::support::server::{
+    SourceSpec, TestConfig, TestServer, assert_absent, eventually, first_stream_url, seed_built,
+};
 use super::support::torrent_builder::{BuiltTorrent, TorrentBuilder, content};
 
 fn origin(kind: &str, id: &str) -> Origin {
@@ -34,16 +33,6 @@ fn descriptor(hash: InfoHash, choice: FileChoice, kind: &str, id: &str) -> PlayD
         },
         origin: origin(kind, id),
     }
-}
-
-fn seed_built(server: &TestServer, built: &BuiltTorrent) -> InfoHash {
-    server.fake().seed(SeedTorrent {
-        torrent: built.bytes.clone(),
-        files: built.files.clone(),
-        trackers: Vec::new(),
-        web_seeds: Vec::new(),
-        private: false,
-    })
 }
 
 fn pack() -> BuiltTorrent {
@@ -105,14 +94,6 @@ fn set_streams(server: &TestServer, episode: u32, streams: serde_json::Value) {
         .stream("series", &format!("tt123:1:{episode}"), streams);
 }
 
-async fn first_stream_url(server: &TestServer, id: &str) -> String {
-    let path = format!("stream/series/{}.json", encode_uri_component(id));
-    let response = server.get(&path).await;
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    let body: serde_json::Value = response.json().await.unwrap();
-    body["streams"][0]["url"].as_str().unwrap().to_string()
-}
-
 fn stream_requests(server: &TestServer, id: &str) -> usize {
     let encoded = encode_uri_component(id);
     server
@@ -134,20 +115,6 @@ fn meta_requests(server: &TestServer) -> usize {
 
 fn find<'a>(items: &'a [DownloadItem], filename: &str) -> Option<&'a DownloadItem> {
     items.iter().find(|item| item.filename == filename)
-}
-
-async fn assert_absent<T, F, Fut, P>(what: &str, mut probe: F, mut bad: P)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = T>,
-    P: FnMut(&T) -> bool,
-{
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
-    while tokio::time::Instant::now() < deadline {
-        let value = probe().await;
-        assert!(!bad(&value), "{what} appeared too early");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }
 
 async fn play(server: &TestServer, url: &str) -> Vec<u8> {

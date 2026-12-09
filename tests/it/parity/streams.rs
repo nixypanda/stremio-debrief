@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 
-use crate::support::mock_addon::{MockAddon, Reply};
+use crate::support::Reply;
+use crate::support::mock_addon::MockAddon;
 use crate::support::torrent_builder::{BuiltTorrent, TorrentBuilder, content};
 use crate::support::web_seed::WebSeed;
 

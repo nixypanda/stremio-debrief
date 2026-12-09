@@ -13,7 +13,8 @@ use stremio_debrief::core::torrent::{
     FileChoice, FileIdx, InfoHash, Tracker, WebSeed, parse_torrent_file,
 };
 
-use crate::support::mock_addon::{Gate, MockAddon, Reply};
+use crate::support::mock_addon::MockAddon;
+use crate::support::{Gate, Reply};
 
 const H: &str = "0123456789abcdef0123456789abcdef01234567";
 

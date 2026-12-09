@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use axum::http::header::RANGE;
 use stremio_debrief::core::Timestamp;
@@ -9,29 +8,15 @@ use stremio_debrief::core::cache::{
     ByteSize, CachedFile, FileProgress, Intent, Origin, PeerHints, RunState, TorrentEntry,
 };
 use stremio_debrief::core::prefetch::PlaybackCursor;
-use stremio_debrief::core::stremio::{ContentRef, PlayDescriptor, SourceId, StremioType};
-use stremio_debrief::core::torrent::{
-    ByteLen, FileChoice, FileIdx, InfoHash, MediaType, RelPath, TorrentRef,
-};
+use stremio_debrief::core::stremio::{SourceId, StremioType};
+use stremio_debrief::core::torrent::{ByteLen, FileChoice, FileIdx, InfoHash, MediaType, RelPath};
 use stremio_debrief::service::DownloadStatus;
 
-use super::support::fake_backend::SeedTorrent;
-use super::support::server::{TestConfig, TestSeed, TestServer, eventually};
-use super::support::torrent_builder::{BuiltTorrent, TorrentBuilder, content};
-
-fn hash(tag: u8) -> InfoHash {
-    format!("{tag:02x}").repeat(20).parse().unwrap()
-}
-
-fn origin(kind: &str, id: &str) -> Origin {
-    Origin {
-        content: ContentRef {
-            kind: StremioType::parse(kind).unwrap(),
-            id: id.parse().unwrap(),
-        },
-        source: SourceId::new("test"),
-    }
-}
+use super::support::server::{
+    TestConfig, TestSeed, TestServer, assert_absent, descriptor, eventually, first_stream_url,
+    hash, origin, seed_built,
+};
+use super::support::torrent_builder::{TorrentBuilder, content};
 
 fn cached_file(
     idx: u32,
@@ -99,30 +84,6 @@ fn complete(
     )
 }
 
-fn seed_built(server: &TestServer, built: &BuiltTorrent) -> InfoHash {
-    server.fake().seed(SeedTorrent {
-        torrent: built.bytes.clone(),
-        files: built.files.clone(),
-        trackers: Vec::new(),
-        web_seeds: Vec::new(),
-        private: false,
-    })
-}
-
-fn descriptor(hash: InfoHash, choice: FileChoice, kind: &str, id: &str) -> PlayDescriptor {
-    PlayDescriptor {
-        torrent: TorrentRef {
-            hash,
-            choice,
-            trackers: Vec::new(),
-            web_seeds: Vec::new(),
-            private: false,
-            filename_hint: None,
-        },
-        origin: origin(kind, id),
-    }
-}
-
 fn episode(id: &str) -> stremio_debrief::core::stremio::Episode {
     match id.parse().unwrap() {
         stremio_debrief::core::stremio::ContentId::Episode(episode) => episode,
@@ -142,20 +103,6 @@ fn cursor(id: &str, hash: InfoHash) -> PlaybackCursor {
 
 fn torrent_dir(server: &TestServer, hash: InfoHash) -> std::path::PathBuf {
     server.cache_dir().join(hash.to_string())
-}
-
-async fn assert_absent<T, F, Fut, P>(what: &str, mut probe: F, mut bad: P)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = T>,
-    P: FnMut(&T) -> bool,
-{
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
-    while tokio::time::Instant::now() < deadline {
-        let value = probe().await;
-        assert!(!bad(&value), "{what} appeared too early");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }
 
 #[tokio::test]
@@ -674,17 +621,6 @@ async fn p18_playback_admission_drops_incomplete_prefetch() {
     );
 
     server.shutdown().await;
-}
-
-async fn first_stream_url(server: &TestServer, id: &str) -> String {
-    let path = format!(
-        "stream/series/{}.json",
-        stremio_debrief::core::stremio::encode_uri_component(id)
-    );
-    let response = server.get(&path).await;
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    let body: serde_json::Value = response.json().await.unwrap();
-    body["streams"][0]["url"].as_str().unwrap().to_string()
 }
 
 #[tokio::test]

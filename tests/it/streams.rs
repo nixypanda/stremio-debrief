@@ -19,7 +19,8 @@ use stremio_debrief::core::torrent::{
     ByteLen, FileChoice, FileIdx, InfoHash, MediaType, RelPath, Tracker,
 };
 
-use super::support::mock_addon::{MockAddon, Reply};
+use super::support::Reply;
+use super::support::mock_addon::MockAddon;
 use super::support::server::{SourceSpec, TestConfig, TestSeed, TestServer};
 use super::support::torrent_builder::{TorrentBuilder, content};
 

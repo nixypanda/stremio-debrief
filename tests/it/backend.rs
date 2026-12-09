@@ -84,9 +84,6 @@ fn two_file_seed() -> (Vec<u8>, SeedTorrent) {
             ("pack/video.mp4".to_string(), b"ABCDEFGH".to_vec()),
             ("pack/note.txt".to_string(), b"WXYZ".to_vec()),
         ],
-        trackers: Vec::new(),
-        web_seeds: Vec::new(),
-        private: false,
     };
     (torrent, seed)
 }
@@ -95,8 +92,9 @@ fn two_file_seed() -> (Vec<u8>, SeedTorrent) {
 async fn fake_backend_piece_arrival_table() {
     let dir = tempfile::tempdir().unwrap();
     let backend = FakeBackend::new(dir.path());
+    let handle = backend.handle();
     let (torrent, seed) = two_file_seed();
-    let hash = backend.seed(seed);
+    let hash = handle.seed(seed);
 
     let r = backend
         .ensure(&torrent_ref(hash), TorrentSource::Magnet)
@@ -110,7 +108,7 @@ async fn fake_backend_piece_arrival_table() {
     };
     let chosen = layout.choose(&FileChoice::Exact(FileIdx::new(1))).unwrap();
     backend.select(&r, &[FileIdx::new(1)]).await.unwrap();
-    assert_eq!(backend.selected(hash), vec![FileIdx::new(1)]);
+    assert_eq!(handle.selected(hash), vec![FileIdx::new(1)]);
 
     let readable = |availability: Availability| match availability {
         Availability::Pieces(map) => map.readable_from(0, chosen.len().get() - 1),
@@ -118,21 +116,21 @@ async fn fake_backend_piece_arrival_table() {
         Availability::Opaque { done } => u64::from(done) * chosen.len().get(),
     };
 
-    let gate = backend.gate_pieces(hash);
+    let gate = handle.gate_pieces(hash);
     assert_eq!(
         readable(backend.availability(&r, &chosen).await.unwrap()),
         0
     );
-    backend.release_bytes(hash, FileIdx::new(1), 2);
+    handle.release_bytes(hash, FileIdx::new(1), 2);
     assert_eq!(
         readable(backend.availability(&r, &chosen).await.unwrap()),
         0
     );
-    backend.incomplete_ext(hash, true);
+    handle.incomplete_ext(hash, true);
     let torrent_dir = dir.path().join(hash.to_string()).join("pack");
     assert!(torrent_dir.join("note.txt.!qB").exists());
     assert!(!torrent_dir.join("note.txt").exists());
-    backend.release_bytes(hash, FileIdx::new(1), 2);
+    handle.release_bytes(hash, FileIdx::new(1), 2);
     assert_eq!(
         readable(backend.availability(&r, &chosen).await.unwrap()),
         4
@@ -142,14 +140,14 @@ async fn fake_backend_piece_arrival_table() {
         b"WXYZ"
     );
     assert!(!torrent_dir.join("note.txt.!qB").exists());
-    assert_eq!(backend.have_pieces(hash), 1);
+    assert_eq!(handle.have_pieces(hash), 1);
 
-    backend.complete_file(hash, FileIdx::new(1));
+    handle.complete_file(hash, FileIdx::new(1));
     assert!(matches!(
         backend.availability(&r, &chosen).await.unwrap(),
         Availability::Complete
     ));
-    let status = backend.status_of(hash).unwrap();
+    let status = handle.status_of(hash).unwrap();
     assert!(status.files[1].done);
     assert!(status.files[1].selected);
     assert_eq!(status.files[1].downloaded, 4);
@@ -165,40 +163,38 @@ async fn fake_backend_piece_arrival_table() {
         other => panic!("unexpected locator: {other:?}"),
     }
 
-    let files = backend.files_on_disk();
+    let files = handle.files_on_disk();
     assert_eq!(
         files,
         vec![(dir.path().join(hash.to_string()).join("pack/note.txt"), 4)]
     );
 
     assert_eq!(backend.export(&r).await.unwrap(), torrent);
-    assert_eq!(backend.exported(), vec![hash]);
-    gate.release();
+    assert_eq!(handle.exported(), vec![hash]);
+    gate.open();
 }
 
 #[tokio::test]
 async fn fake_backend_scripting_table() {
     let dir = tempfile::tempdir().unwrap();
     let backend = FakeBackend::new(dir.path());
+    let handle = backend.handle();
     let torrent = torrent_bytes("movie", 4, &[("movie.mp4", b"ABCDEFGH")]);
-    let hash = backend.seed(SeedTorrent {
+    let hash = handle.seed(SeedTorrent {
         torrent,
         files: vec![("movie/movie.mp4".to_string(), b"ABCDEFGH".to_vec())],
-        trackers: Vec::new(),
-        web_seeds: Vec::new(),
-        private: false,
     });
     let r = backend
         .ensure(&torrent_ref(hash), TorrentSource::Magnet)
         .await
         .unwrap();
 
-    backend.set_metadata_pending(hash, true);
+    handle.set_metadata_pending(hash, true);
     assert!(matches!(
         backend.metadata(&r).await.unwrap(),
         Metadata::Pending
     ));
-    backend.release_metadata(hash);
+    handle.release_metadata(hash);
     assert!(matches!(
         backend.metadata(&r).await.unwrap(),
         Metadata::Ready(_)
@@ -214,7 +210,7 @@ async fn fake_backend_scripting_table() {
         Metadata::Pending
     ));
 
-    backend.fail_next(
+    handle.fail_next(
         FakeMethod::Ensure,
         BackendError::Unavailable("boom".to_string()),
     );
@@ -232,7 +228,7 @@ async fn fake_backend_scripting_table() {
     );
 
     let foreign = InfoHash::from_str("ffffffffffffffffffffffffffffffffffffffff").unwrap();
-    backend.insert_foreign(foreign);
+    handle.insert_foreign(foreign);
     assert!(matches!(
         backend
             .ensure(&torrent_ref(foreign), TorrentSource::Magnet)
@@ -241,34 +237,34 @@ async fn fake_backend_scripting_table() {
     ));
 
     backend.select(&r, &[FileIdx::new(0)]).await.unwrap();
-    assert_eq!(backend.selected(hash), vec![FileIdx::new(0)]);
+    assert_eq!(handle.selected(hash), vec![FileIdx::new(0)]);
     backend.deselect(&r, &[FileIdx::new(0)]).await.unwrap();
-    assert!(backend.selected(hash).is_empty());
-    assert_eq!(backend.deselect_calls(hash), vec![vec![FileIdx::new(0)]]);
+    assert!(handle.selected(hash).is_empty());
+    assert_eq!(handle.deselect_calls(hash), vec![vec![FileIdx::new(0)]]);
 
-    backend.set_file_progress(hash, FileIdx::new(0), 3, false);
-    let status = backend.status_of(hash).unwrap();
+    handle.set_file_progress(hash, FileIdx::new(0), 3, false);
+    let status = handle.status_of(hash).unwrap();
     assert_eq!(status.files[0].downloaded, 3);
     assert!(!status.files[0].done);
 
-    backend.set_checking(hash, true);
+    handle.set_checking(hash, true);
     assert_eq!(
-        backend.status_of(hash).unwrap().phase,
+        handle.status_of(hash).unwrap().phase,
         TorrentPhase::Verifying
     );
-    backend.set_checking(hash, false);
-    assert_eq!(backend.status_of(hash).unwrap().phase, TorrentPhase::Ready);
+    handle.set_checking(hash, false);
+    assert_eq!(handle.status_of(hash).unwrap().phase, TorrentPhase::Ready);
 
     backend.stop(&r).await.unwrap();
-    assert!(backend.status_of(hash).unwrap().stopped);
-    assert_eq!(backend.stop_calls(hash), 1);
+    assert!(handle.status_of(hash).unwrap().stopped);
+    assert_eq!(handle.stop_calls(hash), 1);
 
     backend.remove(&r, true).await.unwrap();
-    assert_eq!(backend.removed(), vec![(hash, true)]);
-    assert!(backend.status_of(hash).is_none());
+    assert_eq!(handle.removed(), vec![(hash, true)]);
+    assert!(handle.status_of(hash).is_none());
 
-    backend.fail_all(Some(BackendError::Unavailable("down".to_string())));
+    handle.fail_all(Some(BackendError::Unavailable("down".to_string())));
     assert!(backend.status().await.is_err());
-    backend.fail_all(None);
+    handle.fail_all(None);
     assert!(backend.status().await.is_ok());
 }

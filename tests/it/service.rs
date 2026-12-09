@@ -25,6 +25,7 @@ use stremio_debrief::store::Store;
 
 use super::support::fake_backend::{FakeBackend, FakeHandle, FakeMethod, SeedTorrent};
 use super::support::mock_addon::MockAddon;
+use super::support::server::hash;
 use super::support::torrent_builder::{BuiltTorrent, TorrentBuilder, content};
 
 const TOKEN: &str = "service-token-0123456789abcdef";
@@ -97,10 +98,6 @@ async fn start_seeded(
     Debrief::start_with_disk(config, store, addons, backend, disk as Arc<dyn FreeSpace>)
         .await
         .unwrap()
-}
-
-fn hash(tag: u8) -> InfoHash {
-    format!("{tag:02x}").repeat(20).parse().unwrap()
 }
 
 fn episode(series: &str, season: u32, number: u32) -> Episode {
@@ -189,9 +186,6 @@ fn seed_backend(handle: &FakeHandle, built: &BuiltTorrent) -> InfoHash {
     handle.seed(SeedTorrent {
         torrent: built.bytes.clone(),
         files: built.files.clone(),
-        trackers: Vec::new(),
-        web_seeds: Vec::new(),
-        private: false,
     })
 }
 
@@ -301,7 +295,7 @@ async fn aborted_open_finishes_select_and_persists() {
     wait_until(|| handle.call_count(FakeMethod::Select) >= 1).await;
     task.abort();
     let _ = task.await;
-    gate.release();
+    gate.open();
 
     let items = wait_for_downloads(&debrief, |items| !items.is_empty()).await;
     assert_eq!(items.len(), 1);
@@ -344,7 +338,7 @@ async fn aborted_open_after_select_persists_row() {
     wait_until(|| !handle.selected(hash).is_empty()).await;
     task.abort();
     let _ = task.await;
-    gate.release();
+    gate.open();
 
     let items = wait_for_downloads(&debrief, |items| !items.is_empty()).await;
     assert_eq!(items.len(), 1);
@@ -398,7 +392,7 @@ async fn shutdown_is_bounded_with_a_stuck_mutation() {
         drained.is_ok(),
         "shutdown is bounded by 5 s drain + 1 s abort drain + 5 s mutation wait"
     );
-    gate.release();
+    gate.open();
     let _ = pause.await;
     debrief.shutdown().await;
 }
@@ -529,7 +523,7 @@ async fn aborted_pause_still_applies() {
     wait_until(|| handle.call_count(FakeMethod::Stop) >= 1).await;
     pause.abort();
     let _ = pause.await;
-    gate.release();
+    gate.open();
     let items = wait_for_downloads(&debrief, |items| {
         items.first().is_some_and(|item| item.paused)
     })
@@ -1166,7 +1160,7 @@ async fn get_during_orphan_reclaim_is_not_stopped() {
         }
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
-    gate.release();
+    gate.open();
     match play.await.unwrap() {
         Ok(_) => {}
         Err(ServiceError::EvictBusy) => {}

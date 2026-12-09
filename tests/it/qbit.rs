@@ -14,9 +14,11 @@ use stremio_debrief::core::torrent::{
     WebSeed as CoreWebSeed,
 };
 
-use crate::support::qbit::{QbitProcess, QbitWebUi, Reply};
+use crate::support::RecordedRequest;
+use crate::support::Reply;
+use crate::support::qbit::{QbitProcess, QbitWebUi};
 use crate::support::torrent_builder::{TorrentBuilder, content};
-use crate::support::web_seed::{RecordedRequest, WebSeed};
+use crate::support::web_seed::WebSeed;
 
 fn hash() -> InfoHash {
     "0123456789abcdef0123456789abcdef01234567".parse().unwrap()

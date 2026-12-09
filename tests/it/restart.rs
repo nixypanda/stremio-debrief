@@ -7,49 +7,14 @@ use stremio_debrief::core::prefetch::PlaybackCursor;
 use stremio_debrief::core::stremio::{
     ContentId, ContentRef, Episode, ImdbId, SourceId, StremioType,
 };
-use stremio_debrief::core::torrent::{
-    ByteLen, FileChoice, FileIdx, InfoHash, MediaType, RelPath, TorrentRef,
-};
+use stremio_debrief::core::torrent::{ByteLen, FileIdx, InfoHash, MediaType, RelPath};
 use stremio_debrief::service::DownloadStatus;
 use stremio_debrief::store::Store;
 
-use super::support::fake_backend::SeedTorrent;
-use super::support::server::{TestConfig, TestSeed, TestServer, eventually};
+use super::support::server::{
+    TestConfig, TestSeed, TestServer, descriptor_for_file, eventually, seed_of,
+};
 use super::support::torrent_builder::{TorrentBuilder, content};
-
-fn descriptor(
-    hash: InfoHash,
-    idx: u32,
-    filename: &str,
-) -> stremio_debrief::core::stremio::PlayDescriptor {
-    stremio_debrief::core::stremio::PlayDescriptor {
-        torrent: TorrentRef {
-            hash,
-            choice: FileChoice::Exact(FileIdx::new(idx)),
-            trackers: Vec::new(),
-            web_seeds: Vec::new(),
-            private: false,
-            filename_hint: Some(filename.to_string()),
-        },
-        origin: Origin {
-            content: ContentRef {
-                kind: StremioType::parse("movie").unwrap(),
-                id: "tt1234567".parse::<ContentId>().unwrap(),
-            },
-            source: SourceId::new("mock"),
-        },
-    }
-}
-
-fn seed_of(built: &super::support::torrent_builder::BuiltTorrent) -> SeedTorrent {
-    SeedTorrent {
-        torrent: built.bytes.clone(),
-        files: built.files.clone(),
-        trackers: Vec::new(),
-        web_seeds: Vec::new(),
-        private: false,
-    }
-}
 
 fn cached(
     idx: u32,
@@ -106,7 +71,7 @@ async fn p15_restart_resumes_and_paused_stays() {
 
     let playing = server
         .client()
-        .get(server.play_url(&descriptor(hash, 0, "video.mp4"), None))
+        .get(server.play_url(&descriptor_for_file(hash, 0, "video.mp4"), None))
         .send()
         .await
         .unwrap();
@@ -155,7 +120,7 @@ async fn p15_restart_resumes_and_paused_stays() {
     assert_eq!(server.fake().select_calls(hash).len(), selects);
     let refused = server
         .client()
-        .get(server.play_url(&descriptor(hash, 1, "extra.mp4"), None))
+        .get(server.play_url(&descriptor_for_file(hash, 1, "extra.mp4"), None))
         .send()
         .await
         .unwrap();
@@ -192,7 +157,7 @@ async fn p16_metadata_timeout_and_startup_retry() {
 
     let response = server
         .client()
-        .get(server.play_url(&descriptor(hash, 0, "never.mp4"), None))
+        .get(server.play_url(&descriptor_for_file(hash, 0, "never.mp4"), None))
         .send()
         .await
         .unwrap();
