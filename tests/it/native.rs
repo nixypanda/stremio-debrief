@@ -428,13 +428,13 @@ async fn s_stream_native_seek_first_byte() {
     assert_eq!(byte[0], data[offset as usize]);
     assert!(
         elapsed < Duration::from_secs(15),
-        "first byte at 48 MiB took {elapsed:?}; NATIVE.md section 6 measured about 1.5 s post-burst and sequential at 1 MiB/s would take about 48 s"
+        "first byte at 48 MiB took {elapsed:?}; measured about 1.5 s post-burst, and sequential at 1 MiB/s would take about 48 s"
     );
     let status = status_of(&backend, built.hash).await;
     let downloaded: u64 = status.files.iter().map(|file| file.downloaded).sum();
     assert!(
         downloaded < (data.len() as u64) / 4,
-        "downloaded {downloaded} of {} before the first byte at 48 MiB; NATIVE.md section 6 measured one 256 KiB piece",
+        "downloaded {downloaded} of {} before the first byte at 48 MiB; measured one 256 KiB piece",
         data.len()
     );
     drop(stream);
