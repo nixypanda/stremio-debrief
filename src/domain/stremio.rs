@@ -8,8 +8,7 @@ use serde_json::Value;
 use subtle::ConstantTimeEq;
 use url::Url;
 
-use crate::core::cache::Origin;
-use crate::core::torrent::{FileChoice, FileIdx, InfoHash, TorrentRef, Tracker, WebSeed};
+use crate::domain::torrent::{FileChoice, FileIdx, InfoHash, TorrentRef, Tracker, WebSeed};
 use crate::stdx::encoding::{decode_base64_lenient, hex_value, sign};
 use crate::stdx::measure::ByteLen;
 
@@ -151,6 +150,12 @@ impl SourceId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Origin {
+    pub content: ContentRef,
+    pub source: SourceId,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -452,7 +457,7 @@ pub fn classify(raw: &RawStreamFields) -> StreamTarget {
     if let Some(link) = raw.url.as_deref()
         && is_magnet(link)
     {
-        let Ok(parts) = crate::core::torrent::parse_magnet(link) else {
+        let Ok(parts) = crate::domain::torrent::parse_magnet(link) else {
             return StreamTarget::Unsupported;
         };
         for tracker in parts.trackers {

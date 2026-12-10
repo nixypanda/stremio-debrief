@@ -5,23 +5,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::Method;
-use stremio_debrief::addons::Addons;
+use stremio_debrief::app::{Debrief, DownloadItem, FreeSpace, PlayResponse, ServiceError};
 use stremio_debrief::config::Config;
-use stremio_debrief::core::cache::{
-    CachedFile, FileProgress, Intent, Origin, PeerHints, RunState, TorrentEntry,
+use stremio_debrief::domain::cache::{
+    CachedFile, FileProgress, Intent, PeerHints, RunState, TorrentEntry,
 };
-use stremio_debrief::core::prefetch::PlaybackCursor;
-use stremio_debrief::core::stremio::{
-    ContentId, ContentRef, Episode, ImdbId, PlayDescriptor, SourceId, StremioType,
+use stremio_debrief::domain::prefetch::PlaybackCursor;
+use stremio_debrief::domain::stremio::{
+    ContentId, ContentRef, Episode, ImdbId, Origin, PlayDescriptor, SourceId, StremioType,
 };
-use stremio_debrief::core::torrent::{
+use stremio_debrief::domain::torrent::{
     FileChoice, FileIdx, InfoHash, MediaType, TorrentRef, parse_torrent_file,
 };
-use stremio_debrief::service::{Debrief, DownloadItem, FreeSpace, PlayResponse, ServiceError};
+use stremio_debrief::infra::addons::Addons;
+use stremio_debrief::infra::persistence::sqlite::Store;
 use stremio_debrief::stdx::measure::{ByteLen, ByteSize};
 use stremio_debrief::stdx::path::RelPath;
 use stremio_debrief::stdx::time::Timestamp;
-use stremio_debrief::store::Store;
 use tempfile::TempDir;
 
 use super::fake_backend::{FakeBackend, FakeHandle};

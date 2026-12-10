@@ -8,8 +8,8 @@ use librqbit::limits::LimitsConfig;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ListenerOptions, Session, SessionOptions,
 };
-use stremio_debrief::backend::native::{NativeBackend, NativeOptions};
-use stremio_debrief::core::torrent::{FileIdx, parse_torrent_file};
+use stremio_debrief::domain::torrent::{FileIdx, parse_torrent_file};
+use stremio_debrief::infra::backends::native::{NativeBackend, NativeOptions};
 use tempfile::TempDir;
 
 use super::server::free_port;

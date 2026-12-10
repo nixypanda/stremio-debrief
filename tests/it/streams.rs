@@ -4,11 +4,11 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use stremio_debrief::config::Config;
-use stremio_debrief::core::cache::{FileProgress, Intent, PeerHints};
-use stremio_debrief::core::stremio::{
+use stremio_debrief::domain::cache::{FileProgress, Intent, PeerHints};
+use stremio_debrief::domain::stremio::{
     CACHE_NAME, CACHED_LABEL, CACHED_MARK, DOWNLOAD_MARK, PlayDescriptor,
 };
-use stremio_debrief::core::torrent::{FileChoice, FileIdx, InfoHash, Tracker};
+use stremio_debrief::domain::torrent::{FileChoice, FileIdx, InfoHash, Tracker};
 use stremio_debrief::stdx::path::RelPath;
 
 use super::support::Reply;

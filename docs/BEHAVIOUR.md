@@ -278,7 +278,7 @@ Keys, defaults and examples are in [GUIDE.md](GUIDE.md). Parsing rules:
 
 | Level | Where | Default | Covers |
 |---|---|---|---|
-| L1 unit | `#[cfg(test)]` in `src/core/*` | yes | every rule above, table-driven; `proptest` for ranges, pieces, eviction safety |
+| L1 unit | `#[cfg(test)]` in `src/domain/*` | yes | every rule above, table-driven; `proptest` for ranges, pieces, eviction safety |
 | L2 integration | `tests/it/*.rs` | yes | real HTTP server, real SQLite (temp), `FakeBackend`, `MockAddon` |
 | L3 adapters | `tests/it/{qbit,native}.rs` | `#[ignore]` | real `qbittorrent-nox` or an in-process librqbit seeder, local web seed or tracker |
 

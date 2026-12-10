@@ -52,7 +52,7 @@ impl<B: DownloadBackend> Inner<B> {
         cursor: Option<&PlaybackCursor>,
     ) -> Result<(), ServiceError> {
         let entries = self.entries();
-        let backend_files: Vec<BackendFileStatus> = match self.backend.status().await {
+        let backend_files: Vec<FileSnapshot> = match self.backend.status().await {
             Ok(statuses) => statuses
                 .into_iter()
                 .flat_map(|torrent| torrent.files)
@@ -132,7 +132,7 @@ impl<B: DownloadBackend> Inner<B> {
         }
     }
 
-    fn observe_statuses(&self, statuses: &[BackendTorrentStatus]) -> HashSet<InfoHash> {
+    fn observe_statuses(&self, statuses: &[TorrentSnapshot]) -> HashSet<InfoHash> {
         let mut state = self.lock();
         let reported: HashMap<InfoHash, TorrentPhase> = statuses
             .iter()
@@ -238,7 +238,7 @@ impl<B: DownloadBackend> Inner<B> {
             drop(gate);
         }
         let entries = self.entries();
-        let backend_files: Vec<BackendFileStatus> = statuses
+        let backend_files: Vec<FileSnapshot> = statuses
             .iter()
             .filter(|status| ready.contains(&status.hash))
             .flat_map(|status| status.files.clone())

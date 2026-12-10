@@ -1,6 +1,6 @@
 use axum::http::header::RANGE;
-use stremio_debrief::core::torrent::{FileChoice, FileIdx, InfoHash};
-use stremio_debrief::service::{DownloadItem, DownloadStatus};
+use stremio_debrief::app::{DownloadItem, DownloadStatus};
+use stremio_debrief::domain::torrent::{FileChoice, FileIdx, InfoHash};
 use stremio_debrief::stdx::encoding::encode_uri_component;
 
 use super::support::fixtures::{content_ref, descriptor_choice};

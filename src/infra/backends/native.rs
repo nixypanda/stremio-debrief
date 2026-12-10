@@ -17,14 +17,16 @@ use librqbit::{
 use librqbit_core::hash_id::Id20;
 use tokio::io::AsyncSeekExt;
 
-use crate::backend::{
-    BackendError, BackendFileStatus, BackendRef, BackendStream, BackendTorrentStatus, Capabilities,
-    DownloadBackend, Locator, Metadata, TorrentPhase, TorrentSource, remove_cache_dir,
-};
-use crate::core::torrent::{
+use crate::domain::torrent::{
     Availability, ChosenFile, FileIdx, FileKey, InfoHash, TorrentLayout, TorrentRef,
     parse_torrent_file,
 };
+use crate::domain::{FileSnapshot, TorrentPhase, TorrentSnapshot};
+use crate::infra::backends::{
+    BackendError, BackendRef, BackendStream, Capabilities, DownloadBackend, Locator, Metadata,
+    TorrentSource,
+};
+use crate::infra::persistence::torrent_files::remove_cache_dir;
 use crate::stdx::path::RelPath;
 
 #[derive(Clone, Debug)]
@@ -101,11 +103,7 @@ pub fn folder_for(cache_dir: &Path, hash: InfoHash, layout: &TorrentLayout) -> P
     base.join(root.as_os_str())
 }
 
-pub fn status_of(
-    hash: InfoHash,
-    layout: &TorrentLayout,
-    view: &TorrentView,
-) -> BackendTorrentStatus {
+pub fn status_of(hash: InfoHash, layout: &TorrentLayout, view: &TorrentView) -> TorrentSnapshot {
     let phase = match view.state {
         ViewState::Initializing => TorrentPhase::Verifying,
         _ => TorrentPhase::Ready,
@@ -123,7 +121,7 @@ pub fn status_of(
             None => true,
             Some(only_files) => only_files.contains(&(span.idx.get() as usize)),
         };
-        files.push(BackendFileStatus {
+        files.push(FileSnapshot {
             key: FileKey {
                 hash,
                 idx: span.idx,
@@ -137,7 +135,7 @@ pub fn status_of(
         };
         index = next;
     }
-    BackendTorrentStatus {
+    TorrentSnapshot {
         hash,
         peers: view.peers,
         speed: view.speed_bytes_per_sec,
@@ -147,8 +145,8 @@ pub fn status_of(
     }
 }
 
-pub fn resolving_status(hash: InfoHash) -> BackendTorrentStatus {
-    BackendTorrentStatus {
+pub fn resolving_status(hash: InfoHash) -> TorrentSnapshot {
+    TorrentSnapshot {
         hash,
         peers: 0,
         speed: 0,
@@ -695,7 +693,7 @@ impl DownloadBackend for NativeBackend {
         Ok(Some(Box::pin(stream)))
     }
 
-    async fn status(&self) -> Result<Vec<BackendTorrentStatus>, BackendError> {
+    async fn status(&self) -> Result<Vec<TorrentSnapshot>, BackendError> {
         let handles: Vec<Arc<ManagedTorrent>> = self.session.with_torrents(|torrents| {
             torrents
                 .map(|(_, handle)| handle.clone())

@@ -1,6 +1,6 @@
 use askama::Template;
 
-use crate::service::{DownloadItem, DownloadStatus, SourceInfo};
+use crate::app::{DownloadItem, DownloadStatus, SourceInfo};
 
 pub const MANIFEST_NAME: &str = "Stremio Debrief";
 pub const MANIFEST_DESCRIPTION: &str = "Your computer downloads and caches torrents from your Stremio addons, then streams them to your TV over your local network.";
@@ -219,7 +219,7 @@ mod tests {
     use std::str::FromStr;
 
     use super::*;
-    use crate::core::torrent::InfoHash;
+    use crate::domain::torrent::InfoHash;
 
     fn item(status: DownloadStatus, paused: bool, filename: &str) -> DownloadItem {
         DownloadItem {

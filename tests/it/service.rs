@@ -1,14 +1,14 @@
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
-use stremio_debrief::backend::BackendError;
-use stremio_debrief::core::cache::{
+use stremio_debrief::app::{DownloadStatus, PlayBody, ServiceError};
+use stremio_debrief::domain::cache::{
     CachedFile, FileProgress, Intent, PeerHints, RunState, TorrentEntry,
 };
-use stremio_debrief::core::torrent::{FileIdx, InfoHash};
-use stremio_debrief::service::{DownloadStatus, PlayBody, ServiceError};
+use stremio_debrief::domain::torrent::{FileIdx, InfoHash};
+use stremio_debrief::infra::backends::BackendError;
+use stremio_debrief::infra::persistence::sqlite::Store;
 use stremio_debrief::stdx::time::Timestamp;
-use stremio_debrief::store::Store;
 
 use super::support::fake_backend::FakeMethod;
 use super::support::fixtures::{

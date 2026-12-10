@@ -1,9 +1,9 @@
 use serde_json::{Value, json};
-use stremio_debrief::core::cache::{CachedFile, FileFailure, FileProgress, Intent};
-use stremio_debrief::core::torrent::{FileIdx, InfoHash};
-use stremio_debrief::service::DownloadStatus;
+use stremio_debrief::app::DownloadStatus;
+use stremio_debrief::domain::cache::{CachedFile, FileFailure, FileProgress, Intent};
+use stremio_debrief::domain::torrent::{FileIdx, InfoHash};
+use stremio_debrief::infra::persistence::sqlite::Store;
 use stremio_debrief::stdx::measure::ByteSize;
-use stremio_debrief::store::Store;
 
 use super::support::fixtures::{cached_file, entry, entry_paused, movie_ref, origin_in};
 use super::support::mock_addon::MockAddon;
@@ -212,8 +212,8 @@ async fn p14_evict() {
         body["streams"][0]["name"],
         format!(
             "{} {}\nAfter evict",
-            stremio_debrief::core::stremio::CACHE_NAME,
-            stremio_debrief::core::stremio::DOWNLOAD_MARK
+            stremio_debrief::domain::stremio::CACHE_NAME,
+            stremio_debrief::domain::stremio::DOWNLOAD_MARK
         )
     );
 

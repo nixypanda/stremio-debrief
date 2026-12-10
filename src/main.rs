@@ -6,14 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use stremio_debrief::addons::Addons;
-use stremio_debrief::backend::AnyBackend;
-use stremio_debrief::backend::native::{NativeBackend, NativeOptions};
-use stremio_debrief::backend::qbittorrent::QbitBackend;
+use stremio_debrief::app::Debrief;
 use stremio_debrief::config::{BackendConfig, Config};
-use stremio_debrief::http::router;
-use stremio_debrief::service::Debrief;
-use stremio_debrief::store::Store;
+use stremio_debrief::infra::addons::Addons;
+use stremio_debrief::infra::backends::AnyBackend;
+use stremio_debrief::infra::backends::native::{NativeBackend, NativeOptions};
+use stremio_debrief::infra::backends::qbittorrent::QbitBackend;
+use stremio_debrief::infra::persistence::sqlite::Store;
+use stremio_debrief::web::router;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 

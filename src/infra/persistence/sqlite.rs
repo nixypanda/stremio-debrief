@@ -7,12 +7,12 @@ use sea_query_sqlx::SqlxValues;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteRow, SqliteSynchronous};
 use sqlx::{AssertSqlSafe, Row, Sqlite, SqlitePool};
 
-use crate::core::cache::{
-    CachedFile, FileFailure, FileProgress, Intent, Origin, PeerHints, RunState, TorrentEntry,
+use crate::domain::cache::{
+    CachedFile, FileFailure, FileProgress, Intent, PeerHints, RunState, TorrentEntry,
 };
-use crate::core::prefetch::PlaybackCursor;
-use crate::core::stremio::{ContentId, ContentRef, ManifestUrl, SourceId, StremioType};
-use crate::core::torrent::{FileIdx, InfoHash, MediaType, Tracker, WebSeed};
+use crate::domain::prefetch::PlaybackCursor;
+use crate::domain::stremio::{ContentId, ContentRef, ManifestUrl, Origin, SourceId, StremioType};
+use crate::domain::torrent::{FileIdx, InfoHash, MediaType, Tracker, WebSeed};
 use crate::stdx::measure::{ByteLen, ByteSize};
 use crate::stdx::path::RelPath;
 use crate::stdx::time::Timestamp;
@@ -611,9 +611,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::core::cache::Origin;
-    use crate::core::stremio::{ContentRef, Episode, ImdbId};
-    use crate::core::torrent::{FileIdx, MediaType};
+    use crate::domain::stremio::{ContentRef, Episode, ImdbId, Origin};
+    use crate::domain::torrent::{FileIdx, MediaType};
 
     const A: u8 = b'A';
     const B: u8 = b'B';

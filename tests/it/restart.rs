@@ -1,8 +1,8 @@
 use serde_json::Value;
-use stremio_debrief::core::cache::{FileProgress, Intent};
-use stremio_debrief::core::torrent::InfoHash;
-use stremio_debrief::service::DownloadStatus;
-use stremio_debrief::store::Store;
+use stremio_debrief::app::DownloadStatus;
+use stremio_debrief::domain::cache::{FileProgress, Intent};
+use stremio_debrief::domain::torrent::InfoHash;
+use stremio_debrief::infra::persistence::sqlite::Store;
 
 use super::support::fixtures::{cached_file, content_ref, cursor_for, entry, episode, origin_in};
 use super::support::server::{TestConfig, TestSeed, TestServer, descriptor_for_file, eventually};
@@ -84,7 +84,7 @@ async fn p16_metadata_timeout_and_startup_retry() {
     let built = TorrentBuilder::new("never")
         .single(content(33, 10_000))
         .build();
-    let layout = stremio_debrief::core::torrent::parse_torrent_file(&built.bytes)
+    let layout = stremio_debrief::domain::torrent::parse_torrent_file(&built.bytes)
         .unwrap()
         .layout;
     let hash = built.hash;

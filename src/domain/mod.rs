@@ -11,7 +11,7 @@ pub const PREFETCH_RETRY: Duration = Duration::from_secs(60);
 pub use torrent::{FileIdx, FileKey, InfoHash};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BackendFileStatus {
+pub struct FileSnapshot {
     pub key: FileKey,
     pub done: bool,
     pub selected: bool,
@@ -26,11 +26,11 @@ pub enum TorrentPhase {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BackendTorrentStatus {
+pub struct TorrentSnapshot {
     pub hash: InfoHash,
     pub peers: u32,
     pub speed: u64,
     pub stopped: bool,
     pub phase: TorrentPhase,
-    pub files: Vec<BackendFileStatus>,
+    pub files: Vec<FileSnapshot>,
 }

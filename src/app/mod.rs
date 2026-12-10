@@ -13,36 +13,40 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body::{Body as HttpBody, Frame};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 
-use crate::addons::Addons;
-use crate::backend::{
-    BackendError, BackendFileStatus, BackendRef, BackendTorrentStatus, DownloadBackend, Locator,
-    Metadata, TorrentPhase, TorrentSource,
-};
 use crate::config::Config;
-use crate::core::cache::{
+use crate::domain::cache::{
     self, Action, AdmissionStep, CachedFile, DiskUsage, FileFailure, FileProgress, Intent, Live,
     PeerHints, Protected, RunState, TorrentEntry,
 };
-use crate::core::prefetch::{self, CursorChange, PlaybackCursor, Prefetch, PrefetchStep};
-use crate::core::stremio::{
+use crate::domain::prefetch::{self, CursorChange, PlaybackCursor, Prefetch, PrefetchStep};
+use crate::domain::stremio::{
     self, CachedFileView, ContentRef, Episode, Offer, PlayDescriptor, PlayKey, SourceId,
     StremioType,
 };
-use crate::core::torrent::{
+use crate::domain::torrent::{
     Availability, ChosenFile, FileChoice, FileIdx, FileKey, InfoHash, PieceMap, TorrentLayout,
     TorrentRef,
 };
+use crate::domain::{FileSnapshot, TorrentPhase, TorrentSnapshot};
+use crate::infra::addons::Addons;
+use crate::infra::backends::{
+    BackendError, BackendRef, DownloadBackend, Locator, Metadata, TorrentSource,
+};
+use crate::infra::persistence::sqlite::{Store, StoreError};
+use crate::infra::persistence::torrent_files::{CacheDirError, torrent_path, write_torrent_file};
 use crate::stdx::encoding::encode_uri_component;
 use crate::stdx::measure::{ByteLen, ByteSize, RangeRequest};
 use crate::stdx::time::{OrphanDecision, Timestamp, orphan_decision};
-use crate::store::{Store, StoreError};
 
 mod maintenance;
+mod state;
 mod streaming;
+
+use state::*;
 
 pub use streaming::{PlayBody, PlayStream};
 
@@ -93,302 +97,6 @@ struct Inner<B: DownloadBackend> {
     tasks: Mutex<JoinSet<()>>,
 }
 
-#[derive(Default)]
-struct Slot {
-    entry: Option<TorrentEntry>,
-    readers: u32,
-    pending: u32,
-    live_access: Option<Timestamp>,
-    direct_access: Option<Timestamp>,
-    ensure: Option<Arc<Ensure>>,
-    eviction: Option<Arc<Notify>>,
-    phase: SlotPhase,
-    files: HashMap<FileIdx, u32>,
-}
-
-#[derive(Default)]
-enum SlotPhase {
-    #[default]
-    Unknown,
-    Verifying(TorrentLayout),
-    Ready(TorrentLayout),
-}
-
-impl SlotPhase {
-    fn layout(&self) -> Option<&TorrentLayout> {
-        match self {
-            Self::Unknown => None,
-            Self::Verifying(layout) | Self::Ready(layout) => Some(layout),
-        }
-    }
-
-    fn phase(&self) -> Option<TorrentPhase> {
-        match self {
-            Self::Unknown => None,
-            Self::Verifying(_) => Some(TorrentPhase::Verifying),
-            Self::Ready(_) => Some(TorrentPhase::Ready),
-        }
-    }
-}
-
-impl Slot {
-    fn tracked(&self) -> bool {
-        self.entry.is_some()
-            || self.ensure.is_some()
-            || self.eviction.is_some()
-            || self.readers > 0
-            || self.pending > 0
-    }
-
-    fn access(&self) -> Option<Timestamp> {
-        self.live_access.max(self.direct_access)
-    }
-
-    fn release_file(&mut self, idx: FileIdx) {
-        if let Some(count) = self.files.get_mut(&idx) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.files.remove(&idx);
-            }
-        }
-    }
-
-    fn forget_ready(&mut self) {
-        self.phase = SlotPhase::Unknown;
-        self.live_access = None;
-    }
-
-    fn forget_access(&mut self) {
-        self.live_access = None;
-        self.direct_access = None;
-    }
-
-    fn is_empty(&self) -> bool {
-        !self.tracked()
-            && self.live_access.is_none()
-            && self.direct_access.is_none()
-            && matches!(self.phase, SlotPhase::Unknown)
-            && self.files.is_empty()
-    }
-}
-
-#[derive(Default)]
-struct LiveState {
-    slots: HashMap<InfoHash, Slot>,
-    order: Vec<InfoHash>,
-    prefetch_generation: u64,
-    prefetch: Option<Prefetch>,
-}
-
-impl LiveState {
-    fn slot(&self, hash: InfoHash) -> Option<&Slot> {
-        self.slots.get(&hash)
-    }
-
-    fn slot_mut(&mut self, hash: InfoHash) -> &mut Slot {
-        self.slots.entry(hash).or_default()
-    }
-
-    fn entry(&self, hash: InfoHash) -> Option<&TorrentEntry> {
-        self.slot(hash)?.entry.as_ref()
-    }
-
-    fn entries(&self) -> impl Iterator<Item = &TorrentEntry> {
-        self.slots.values().filter_map(|slot| slot.entry.as_ref())
-    }
-
-    fn paused(&self, hash: InfoHash) -> bool {
-        self.entry(hash)
-            .is_some_and(|entry| entry.run() == RunState::Paused)
-    }
-
-    fn busy(&self, hash: InfoHash) -> bool {
-        self.slot(hash)
-            .is_some_and(|slot| slot.readers > 0 || slot.pending > 0)
-    }
-
-    fn tracked(&self, hash: InfoHash) -> bool {
-        self.slot(hash).is_some_and(Slot::tracked)
-    }
-
-    fn access(&self, hash: InfoHash) -> Option<Timestamp> {
-        self.slot(hash).and_then(Slot::access)
-    }
-}
-
-struct Ensure {
-    tx: watch::Sender<Option<EnsureOutcome>>,
-    live: Arc<Mutex<LiveState>>,
-    hash: InfoHash,
-}
-
-type EnsureOutcome = Result<Ready, EnsureFailure>;
-
-#[derive(Clone, Debug)]
-enum EnsureFailure {
-    Backend(BackendError),
-    MetadataTimeout,
-    Io {
-        kind: std::io::ErrorKind,
-        message: String,
-    },
-}
-
-#[derive(Clone)]
-struct Ready {
-    reference: BackendRef,
-    layout: TorrentLayout,
-}
-
-impl Ensure {
-    fn new(live: Arc<Mutex<LiveState>>, hash: InfoHash) -> Arc<Self> {
-        let (tx, _) = watch::channel::<Option<EnsureOutcome>>(None);
-        Arc::new(Self { tx, live, hash })
-    }
-
-    fn subscribe(&self) -> watch::Receiver<Option<EnsureOutcome>> {
-        self.tx.subscribe()
-    }
-
-    fn finish(&self, outcome: EnsureOutcome) {
-        self.release();
-        self.tx.send_replace(Some(outcome));
-    }
-
-    fn release(&self) {
-        let mut state = lock(&self.live);
-        if state
-            .slot(self.hash)
-            .and_then(|slot| slot.ensure.as_ref())
-            .is_some_and(|current| std::ptr::eq(current.as_ref(), self))
-        {
-            state.slot_mut(self.hash).ensure = None;
-        }
-    }
-}
-
-impl Drop for Ensure {
-    fn drop(&mut self) {
-        self.release();
-        if self.tx.borrow().is_none() {
-            self.tx.send_replace(Some(Err(EnsureFailure::Backend(
-                BackendError::Unavailable("ensure cancelled".to_string()),
-            ))));
-        }
-    }
-}
-
-enum Lease {
-    Read(FileIdx),
-    Direct,
-    Pending,
-}
-
-struct LeaseGuard {
-    live: Arc<Mutex<LiveState>>,
-    hash: InfoHash,
-    lease: Lease,
-}
-
-impl LeaseGuard {
-    fn read(live: Arc<Mutex<LiveState>>, key: FileKey) -> Self {
-        {
-            let mut state = lock(&live);
-            let slot = state.slot_mut(key.hash);
-            slot.readers += 1;
-            *slot.files.entry(key.idx).or_insert(0) += 1;
-        }
-        Self {
-            live,
-            hash: key.hash,
-            lease: Lease::Read(key.idx),
-        }
-    }
-
-    fn direct_reserved(live: Arc<Mutex<LiveState>>, hash: InfoHash) -> Self {
-        Self {
-            live,
-            hash,
-            lease: Lease::Direct,
-        }
-    }
-
-    fn pending_reserved(live: Arc<Mutex<LiveState>>, hash: InfoHash) -> Self {
-        Self {
-            live,
-            hash,
-            lease: Lease::Pending,
-        }
-    }
-}
-
-impl Drop for LeaseGuard {
-    fn drop(&mut self) {
-        let stamp = now();
-        let mut state = lock(&self.live);
-        let slot = state.slot_mut(self.hash);
-        match self.lease {
-            Lease::Read(idx) => {
-                slot.readers = slot.readers.saturating_sub(1);
-                slot.release_file(idx);
-                slot.live_access = Some(stamp);
-            }
-            Lease::Direct => {
-                slot.readers = slot.readers.saturating_sub(1);
-                slot.direct_access = Some(stamp);
-            }
-            Lease::Pending => slot.pending = slot.pending.saturating_sub(1),
-        }
-    }
-}
-
-struct EvictionGate {
-    live: Arc<Mutex<LiveState>>,
-    hash: InfoHash,
-    gate: Arc<Notify>,
-}
-
-impl EvictionGate {
-    fn close(live: Arc<Mutex<LiveState>>, hash: InfoHash) -> Option<Self> {
-        let gate = {
-            let mut state = lock(&live);
-            if state.slot(hash).is_some_and(|slot| {
-                slot.eviction.is_some()
-                    || slot.ensure.is_some()
-                    || slot.readers > 0
-                    || slot.pending > 0
-            }) {
-                return None;
-            }
-            let gate = Arc::new(Notify::new());
-            state.slot_mut(hash).eviction = Some(gate.clone());
-            gate
-        };
-        Some(Self { live, hash, gate })
-    }
-}
-
-impl Drop for EvictionGate {
-    fn drop(&mut self) {
-        if let Some(slot) = lock(&self.live).slots.get_mut(&self.hash) {
-            slot.eviction = None;
-        }
-        self.gate.notify_waiters();
-    }
-}
-
-fn lock(live: &Mutex<LiveState>) -> std::sync::MutexGuard<'_, LiveState> {
-    live.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn now() -> Timestamp {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis())
-        .unwrap_or(0);
-    Timestamp::from_millis(i64::try_from(millis).unwrap_or(i64::MAX))
-}
-
 fn range_bounds(range: &RangeRequest) -> (u64, u64) {
     match range {
         RangeRequest::Whole(range) | RangeRequest::Partial(range) => (range.start(), range.end()),
@@ -435,59 +143,6 @@ fn play_headers(filename: &str, media: &str, len: ByteLen, range: RangeRequest) 
         );
     }
     headers
-}
-
-fn entries_snapshot(state: &LiveState) -> Vec<TorrentEntry> {
-    let mut seen = HashSet::new();
-    let mut entries = Vec::with_capacity(state.slots.len());
-    for hash in &state.order {
-        if seen.insert(*hash)
-            && let Some(entry) = state.entry(*hash)
-        {
-            entries.push(entry.clone());
-        }
-    }
-    let mut leftover: Vec<InfoHash> = state
-        .entries()
-        .map(TorrentEntry::hash)
-        .filter(|hash| !seen.contains(hash))
-        .collect();
-    leftover.sort();
-    entries.extend(
-        leftover
-            .into_iter()
-            .filter_map(|hash| state.entry(hash).cloned()),
-    );
-    entries
-}
-
-fn live_snapshot(state: &LiveState) -> Live {
-    let mut live = Live::default();
-    for (hash, slot) in &state.slots {
-        if slot.readers > 0 {
-            live.readers.insert(*hash, slot.readers);
-        }
-        if slot.pending > 0 {
-            live.pending.insert(*hash, slot.pending);
-        }
-        if let Some(stamp) = slot.live_access {
-            live.live_access.insert(*hash, stamp);
-        }
-        if let Some(stamp) = slot.direct_access {
-            live.direct_access.insert(*hash, stamp);
-        }
-        if slot.eviction.is_some() {
-            live.evicting.insert(*hash);
-        }
-    }
-    live
-}
-
-fn protect(state: &LiveState) -> Protected {
-    match &state.prefetch {
-        None => Protected::empty(),
-        Some(prefetch) => Protected::from_cursor(prefetch.cursor(), prefetch.window()),
-    }
 }
 
 fn failure_token(error: &ServiceError) -> String {
@@ -555,14 +210,6 @@ fn intent_for(state: &LiveState, key: FileKey, meaningful: bool) -> Intent {
         .and_then(|entry| entry.file(key.idx))
         .map(|file| &file.intent);
     cache::promoted_intent(current, meaningful)
-}
-
-fn put_entry(state: &mut LiveState, entry: TorrentEntry) {
-    let hash = entry.hash();
-    if !state.order.contains(&hash) {
-        state.order.push(hash);
-    }
-    state.slot_mut(hash).entry = Some(entry);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -677,13 +324,6 @@ impl<B: DownloadBackend> Inner<B> {
         self.config.cache_dir()
     }
 
-    fn torrent_path(&self, hash: InfoHash) -> PathBuf {
-        self.config
-            .state_dir()
-            .join("torrents")
-            .join(format!("{hash}.torrent"))
-    }
-
     fn spawn(self: &Arc<Self>, future: impl Future<Output = ()> + Send + 'static) -> bool {
         let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
         while tasks.try_join_next().is_some() {}
@@ -760,7 +400,10 @@ impl<B: DownloadBackend> Inner<B> {
             backend_down: AtomicBool::new(false),
             tasks: Mutex::new(JoinSet::new()),
         });
-        for action in cache::on_startup(&entries, active_cursor.as_ref()) {
+        for action in cache::on_startup(
+            &entries,
+            active_cursor.as_ref().map(|cursor| &cursor.episode),
+        ) {
             match action {
                 Action::Demote(key) => {
                     let _mutation = inner.mutation.lock().await;
@@ -970,7 +613,9 @@ impl<B: DownloadBackend> Inner<B> {
 
     async fn do_ensure(&self, torrent: &TorrentRef) -> Result<Ready, EnsureFailure> {
         let hash = torrent.hash;
-        let stored = tokio::fs::read(self.torrent_path(hash)).await.ok();
+        let stored = tokio::fs::read(torrent_path(self.config.state_dir(), hash))
+            .await
+            .ok();
         let from_magnet = stored.is_none();
         let source = stored
             .map(TorrentSource::File)
@@ -1060,7 +705,7 @@ impl<B: DownloadBackend> Inner<B> {
                 });
             }
         };
-        if let Err(error) = self.write_torrent_file(hash, &bytes).await {
+        if let Err(error) = write_torrent_file(self.config.state_dir(), hash, &bytes).await {
             self.cleanup(hash, false).await;
             return Err(EnsureFailure::Io {
                 kind: error.kind(),
@@ -1097,19 +742,6 @@ impl<B: DownloadBackend> Inner<B> {
         if !removed {
             let _ = self.backend.remove(&BackendRef::new(hash), false).await;
         }
-    }
-
-    async fn write_torrent_file(&self, hash: InfoHash, bytes: &[u8]) -> std::io::Result<()> {
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            options.mode(0o600);
-        }
-        let mut file = options.open(self.torrent_path(hash)).await?;
-        file.write_all(bytes).await?;
-        file.sync_all().await?;
-        Ok(())
     }
 
     async fn ranged(
@@ -1542,9 +1174,15 @@ impl<B: DownloadBackend> Inner<B> {
                 Ok(()) | Err(BackendError::NotFound) => {}
                 Err(error) => return Err(ServiceError::from(error)),
             }
-            let directory = remove_cache_dir(self.cache_dir(), hash).await;
+            let directory =
+                crate::infra::persistence::torrent_files::remove_cache_dir(self.cache_dir(), hash)
+                    .await
+                    .map_err(|error| match error {
+                        CacheDirError::UnsafePath => ServiceError::UnsafePath,
+                        CacheDirError::Io(error) => ServiceError::Io(error),
+                    });
             if mode == EvictMode::Manual {
-                let _ = tokio::fs::remove_file(self.torrent_path(hash)).await;
+                let _ = tokio::fs::remove_file(torrent_path(self.config.state_dir(), hash)).await;
             }
             {
                 let mut state = self.lock();
@@ -1632,7 +1270,7 @@ impl<B: DownloadBackend> Inner<B> {
             return Err(ServiceError::Busy);
         }
         let statuses = self.backend.status().await.unwrap_or_default();
-        let status_files: Vec<BackendFileStatus> = statuses
+        let status_files: Vec<FileSnapshot> = statuses
             .into_iter()
             .find(|status| status.hash == hash)
             .map(|status| status.files)
@@ -1877,33 +1515,6 @@ async fn wait_ensure(
     outcome.map_err(ServiceError::from)
 }
 
-async fn remove_cache_dir(cache_dir: &Path, hash: InfoHash) -> Result<(), ServiceError> {
-    let directory = cache_dir.join(hash.to_string());
-    match tokio::fs::symlink_metadata(&directory).await {
-        Ok(metadata) if metadata.file_type().is_dir() => {}
-        Ok(_) => return Err(ServiceError::UnsafePath),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(ServiceError::Io(error)),
-    }
-    let Ok(real_cache) = tokio::fs::canonicalize(cache_dir).await else {
-        return Ok(());
-    };
-    let Ok(real_dir) = tokio::fs::canonicalize(&directory).await else {
-        return Ok(());
-    };
-    if real_dir.parent() != Some(real_cache.as_path()) {
-        return Err(ServiceError::UnsafePath);
-    }
-    match tokio::fs::remove_dir_all(&real_dir).await {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => {
-            tracing::warn!(%error, "cache directory removal");
-            Ok(())
-        }
-    }
-}
-
 impl From<BackendError> for EnsureFailure {
     fn from(value: BackendError) -> Self {
         Self::Backend(value)
@@ -1944,7 +1555,7 @@ pub struct DownloadItem {
     pub error: Option<String>,
 }
 
-pub use crate::core::cache::DownloadStatus;
+pub use crate::domain::cache::DownloadStatus;
 
 pub struct SourceInfo {
     pub id: Option<SourceId>,

@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::http::header::RANGE;
-use stremio_debrief::core::cache::{FileProgress, Intent};
-use stremio_debrief::core::torrent::{FileChoice, FileIdx, InfoHash};
-use stremio_debrief::service::DownloadStatus;
+use stremio_debrief::app::DownloadStatus;
+use stremio_debrief::domain::cache::{FileProgress, Intent};
+use stremio_debrief::domain::torrent::{FileChoice, FileIdx, InfoHash};
 use stremio_debrief::stdx::path::RelPath;
 
 use super::support::fixtures::{

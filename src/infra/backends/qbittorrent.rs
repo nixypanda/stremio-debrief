@@ -6,14 +6,16 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde_json::Value;
 use url::Url;
 
-use crate::backend::{
-    BackendError, BackendFileStatus, BackendRef, BackendStream, BackendTorrentStatus, Capabilities,
-    DownloadBackend, Locator, Metadata, TorrentPhase, TorrentSource, remove_cache_dir,
-};
-use crate::core::torrent::{
+use crate::domain::torrent::{
     Availability, ChosenFile, FileIdx, FileKey, InfoHash, PieceMap, TorrentLayout, TorrentRef,
     Tracker, WebSeed,
 };
+use crate::domain::{FileSnapshot, TorrentPhase, TorrentSnapshot};
+use crate::infra::backends::{
+    BackendError, BackendRef, BackendStream, Capabilities, DownloadBackend, Locator, Metadata,
+    TorrentSource,
+};
+use crate::infra::persistence::torrent_files::remove_cache_dir;
 use crate::stdx::path::RelPath;
 
 const DEFAULT_CATEGORY: &str = "stremio-debrief";
@@ -629,7 +631,7 @@ impl DownloadBackend for QbitBackend {
         Ok(None)
     }
 
-    async fn status(&self) -> Result<Vec<BackendTorrentStatus>, BackendError> {
+    async fn status(&self) -> Result<Vec<TorrentSnapshot>, BackendError> {
         let value = self
             .get_json(self.query(
                 "api/v2/torrents/info",
@@ -871,7 +873,7 @@ fn status_from_info(
     hash: InfoHash,
     info: &Value,
     files: &Value,
-) -> Result<BackendTorrentStatus, BackendError> {
+) -> Result<TorrentSnapshot, BackendError> {
     let state = state_of(info);
     let peers = info.get("num_seeds").and_then(Value::as_u64).unwrap_or(0)
         + info.get("num_leechs").and_then(Value::as_u64).unwrap_or(0);
@@ -887,7 +889,7 @@ fn status_from_info(
     } else {
         TorrentPhase::Ready
     };
-    Ok(BackendTorrentStatus {
+    Ok(TorrentSnapshot {
         hash,
         peers: u32::try_from(peers).unwrap_or(u32::MAX),
         speed,
@@ -897,7 +899,7 @@ fn status_from_info(
     })
 }
 
-fn file_statuses(hash: InfoHash, files: &Value) -> Vec<BackendFileStatus> {
+fn file_statuses(hash: InfoHash, files: &Value) -> Vec<FileSnapshot> {
     let Some(entries) = files.as_array() else {
         return Vec::new();
     };
@@ -919,7 +921,7 @@ fn file_statuses(hash: InfoHash, files: &Value) -> Vec<BackendFileStatus> {
             } else {
                 (size as f64 * progress).round() as u64
             };
-            BackendFileStatus {
+            FileSnapshot {
                 key: FileKey {
                     hash,
                     idx: FileIdx::new(idx),
@@ -1122,7 +1124,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::core::torrent::{FileChoice, parse_magnet};
+    use crate::domain::torrent::{FileChoice, parse_magnet};
 
     fn hash() -> InfoHash {
         "0123456789abcdef0123456789abcdef01234567".parse().unwrap()

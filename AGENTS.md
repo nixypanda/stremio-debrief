@@ -7,7 +7,7 @@ Read before changing code:
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): principles, layout, shell invariants, dependencies.
 - [docs/BEHAVIOUR.md](docs/BEHAVIOUR.md): the observable spec and the test levels. Rule anchors (`S-…`) appear in test names.
-- [docs/BACKENDS.md](docs/BACKENDS.md): qBittorrent safety rules and API facts, librqbit facts. Read it before touching `src/backend/`.
+- [docs/BACKENDS.md](docs/BACKENDS.md): qBittorrent safety rules and API facts, librqbit facts. Read it before touching `src/infra/backends/`.
 - [docs/GUIDE.md](docs/GUIDE.md): user-facing configuration. Update it when a config key or NixOS option changes.
 
 ## Commands
@@ -21,19 +21,19 @@ nix flake check
 ```
 
 `scripts/check.sh` must pass before work counts as done. L3 tests are slow
-and `#[ignore]`d; run them when you touch `src/backend/`, `service/` or the HTTP
+and `#[ignore]`d; run them when you touch `src/infra/backends/`, `app/` or the HTTP
 contract.
 
 ## Hard rules
 
-1. **Core is pure.** `src/core/**` must pass `scripts/check-core.sh`: no
+1. **Domain is pure.** `src/domain/**` must pass `scripts/check-core.sh`: no
    `tokio`, `reqwest`, `sqlx`, `sea_query`, `axum` or `rustix`, no clock, no
    filesystem, no `std::net`; only `std::{collections, fmt, num, ops, path
    (non-IO methods), str, sync, cmp, convert, error, hash, iter, borrow,
    time::Duration}`.
 2. **Principles** in ARCHITECTURE (functional core, parse don't validate,
    invalid states unrepresentable) are reviewed strictly. Decisions live in the
-   core; the shell gathers inputs and executes.
+   domain; the shell gathers inputs and executes.
 3. **One crate, one integration binary** (`tests/it/main.rs`). Don't add crates,
    workspaces, or test files outside `tests/it/`.
 4. **Cohesive modules.** A new file needs a reason; don't split into one type per file.

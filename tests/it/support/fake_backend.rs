@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use stremio_debrief::backend::{
-    BackendError, BackendFileStatus, BackendRef, BackendStream, BackendTorrentStatus, Capabilities,
-    DownloadBackend, Locator, Metadata, TorrentPhase, TorrentSource,
-};
-use stremio_debrief::core::torrent::{
+use stremio_debrief::domain::torrent::{
     Availability, ChosenFile, FileChoice, FileIdx, FileKey, InfoHash, PieceMap, TorrentLayout,
     TorrentRef,
+};
+use stremio_debrief::domain::{FileSnapshot, TorrentPhase, TorrentSnapshot};
+use stremio_debrief::infra::backends::{
+    BackendError, BackendRef, BackendStream, Capabilities, DownloadBackend, Locator, Metadata,
+    TorrentSource,
 };
 use stremio_debrief::stdx::measure::RangeRequest;
 use stremio_debrief::stdx::path::RelPath;
@@ -153,7 +154,7 @@ impl Torrent {
         }
     }
 
-    fn status(&self) -> BackendTorrentStatus {
+    fn status(&self) -> TorrentSnapshot {
         let mut files = Vec::new();
         if let Some(layout) = &self.layout {
             let mut index = 0u32;
@@ -163,7 +164,7 @@ impl Torrent {
                     Some((downloaded, done)) => (*downloaded, *done),
                     None => (self.downloaded(idx), self.is_done(idx)),
                 };
-                files.push(BackendFileStatus {
+                files.push(FileSnapshot {
                     key: FileKey {
                         hash: self.hash,
                         idx,
@@ -175,7 +176,7 @@ impl Torrent {
                 index += 1;
             }
         }
-        BackendTorrentStatus {
+        TorrentSnapshot {
             hash: self.hash,
             peers: self.peers,
             speed: self.speed,
@@ -423,7 +424,7 @@ impl FakeBackend {
         }
         let (layout, torrent) = match &src {
             TorrentSource::File(bytes) => {
-                match stremio_debrief::core::torrent::parse_torrent_file(bytes) {
+                match stremio_debrief::domain::torrent::parse_torrent_file(bytes) {
                     Ok(meta) => (Some(meta.layout), Some(bytes.clone())),
                     Err(_) => {
                         return Err(BackendError::Unavailable(
@@ -598,14 +599,14 @@ impl FakeBackend {
         Ok(Locator::LocalPath(path))
     }
 
-    fn statuses(&self) -> Vec<BackendTorrentStatus> {
+    fn statuses(&self) -> Vec<TorrentSnapshot> {
         let torrents = self.inner.torrents.lock().unwrap();
-        let mut out: Vec<BackendTorrentStatus> = torrents.values().map(Torrent::status).collect();
+        let mut out: Vec<TorrentSnapshot> = torrents.values().map(Torrent::status).collect();
         out.sort_by_key(|status| status.hash);
         out
     }
 
-    async fn do_status(&self) -> Result<Vec<BackendTorrentStatus>, BackendError> {
+    async fn do_status(&self) -> Result<Vec<TorrentSnapshot>, BackendError> {
         self.record(FakeMethod::Status, None);
         if let Some(error) = self.take_failure(FakeMethod::Status) {
             return Err(error);
@@ -796,7 +797,7 @@ fn parse_ref(r: &BackendRef) -> Option<InfoHash> {
 
 impl FakeHandle {
     pub fn seed(&self, seed: SeedTorrent) -> InfoHash {
-        let meta = stremio_debrief::core::torrent::parse_torrent_file(&seed.torrent)
+        let meta = stremio_debrief::domain::torrent::parse_torrent_file(&seed.torrent)
             .expect("seed torrent parses");
         let file_count = (0u32..)
             .take_while(|index| meta.layout.file(FileIdx::new(*index)).is_some())
@@ -1156,7 +1157,7 @@ impl FakeHandle {
         self.removed()
     }
 
-    pub fn status_of(&self, hash: InfoHash) -> Option<BackendTorrentStatus> {
+    pub fn status_of(&self, hash: InfoHash) -> Option<TorrentSnapshot> {
         self.inner
             .torrents
             .lock()
@@ -1289,7 +1290,7 @@ impl DownloadBackend for FakeBackend {
         self.do_open_stream(r, f, start).await
     }
 
-    async fn status(&self) -> Result<Vec<BackendTorrentStatus>, BackendError> {
+    async fn status(&self) -> Result<Vec<TorrentSnapshot>, BackendError> {
         self.do_status().await
     }
 

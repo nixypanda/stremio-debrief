@@ -1,7 +1,7 @@
 # Backends
 
 `backend.kind` selects an implementation of `DownloadBackend`
-(`src/backend/mod.rs`), dispatched statically through `AnyBackend`. The trait
+(`src/infra/backends/mod.rs`), dispatched statically through `AnyBackend`. The trait
 is the contract; this file records what the code can't say.
 
 Both backends keep files at `<cacheDir>/<infohash>/<torrent-relative path>`.

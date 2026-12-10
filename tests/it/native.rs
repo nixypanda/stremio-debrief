@@ -1,20 +1,20 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use stremio_debrief::addons::Addons;
-use stremio_debrief::backend::native::{NativeBackend, NativeOptions};
-use stremio_debrief::backend::{
-    AnyBackend, BackendError, BackendRef, DownloadBackend, Locator, Metadata, TorrentSource,
-};
+use stremio_debrief::app::Debrief;
 use stremio_debrief::config::Config;
-use stremio_debrief::core::stremio::PlayKey;
-use stremio_debrief::core::torrent::{
+use stremio_debrief::domain::stremio::PlayKey;
+use stremio_debrief::domain::torrent::{
     FileChoice, FileIdx, InfoHash, TorrentLayout, TorrentRef, Tracker,
 };
-use stremio_debrief::http::router;
-use stremio_debrief::service::Debrief;
+use stremio_debrief::infra::addons::Addons;
+use stremio_debrief::infra::backends::native::{NativeBackend, NativeOptions};
+use stremio_debrief::infra::backends::{
+    AnyBackend, BackendError, BackendRef, DownloadBackend, Locator, Metadata, TorrentSource,
+};
+use stremio_debrief::infra::persistence::sqlite::Store;
 use stremio_debrief::stdx::encoding::encode_uri_component;
-use stremio_debrief::store::Store;
+use stremio_debrief::web::router;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -53,7 +53,7 @@ async fn wait_ready<B: DownloadBackend>(backend: &B, reference: &BackendRef) -> 
 async fn status_of<B: DownloadBackend>(
     backend: &B,
     hash: InfoHash,
-) -> stremio_debrief::backend::BackendTorrentStatus {
+) -> stremio_debrief::domain::TorrentSnapshot {
     backend
         .status()
         .await
@@ -347,7 +347,7 @@ async fn l3_native_magnet_metadata() {
     let _layout = wait_ready(&backend, &reference).await;
     let exported = backend.export(&reference).await.unwrap();
     assert_eq!(
-        stremio_debrief::core::torrent::parse_torrent_file(&exported)
+        stremio_debrief::domain::torrent::parse_torrent_file(&exported)
             .unwrap()
             .hash,
         built.hash
@@ -536,7 +536,7 @@ async fn l3_native_restart_resumes() {
             .into_iter()
             .find(|status| status.hash == built.hash);
         if let Some(status) = status
-            && status.phase != stremio_debrief::backend::TorrentPhase::Verifying
+            && status.phase != stremio_debrief::domain::TorrentPhase::Verifying
         {
             break status;
         }

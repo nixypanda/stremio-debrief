@@ -1,28 +1,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use crate::core::IDLE_GRACE;
-use crate::core::prefetch::PlaybackCursor;
-use crate::core::stremio::{ContentId, ContentRef, SourceId, StremioType};
-use crate::core::torrent::{FileIdx, FileKey, InfoHash, MediaType, Tracker, WebSeed};
-use crate::core::{BackendFileStatus, BackendTorrentStatus, TorrentPhase};
+use crate::domain::IDLE_GRACE;
+use crate::domain::stremio::{ContentId, Episode, Origin, StremioType};
+use crate::domain::torrent::{FileIdx, FileKey, InfoHash, MediaType, Tracker, WebSeed};
+use crate::domain::{FileSnapshot, TorrentPhase, TorrentSnapshot};
 use crate::stdx::collections::{NonEmpty, NonEmptyMap};
 use crate::stdx::measure::{ByteLen, ByteSize};
 use crate::stdx::path::RelPath;
 use crate::stdx::time::Timestamp;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Origin {
-    pub content: ContentRef,
-    pub source: SourceId,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Intent {
     Playback,
-    Prefetch {
-        parent: crate::core::stremio::Episode,
-    },
+    Prefetch { parent: Episode },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,8 +47,8 @@ pub struct DownloadInputs<'a> {
     pub len: ByteLen,
     pub paused_downloaded: ByteSize,
     pub phase: TorrentPhase,
-    pub backend: Option<&'a BackendTorrentStatus>,
-    pub file: Option<&'a BackendFileStatus>,
+    pub backend: Option<&'a TorrentSnapshot>,
+    pub file: Option<&'a FileSnapshot>,
 }
 
 pub struct DownloadView {
@@ -381,15 +372,6 @@ impl Protected {
         }
     }
 
-    pub fn from_cursor(cursor: &PlaybackCursor, window: &[ContentId]) -> Self {
-        let mut ids: HashSet<ContentId> = window.iter().cloned().collect();
-        ids.insert(ContentId::Episode(cursor.episode.clone()));
-        Self {
-            kind: cursor.kind.clone(),
-            ids,
-        }
-    }
-
     fn matches(&self, origin: &Origin) -> bool {
         origin.content.kind == self.kind && self.ids.contains(&origin.content.id)
     }
@@ -689,13 +671,13 @@ pub enum Action {
 }
 
 fn backend_file<'a>(
-    by_key: &'a HashMap<FileKey, &'a BackendFileStatus>,
+    by_key: &'a HashMap<FileKey, &'a FileSnapshot>,
     key: FileKey,
-) -> Option<&'a BackendFileStatus> {
+) -> Option<&'a FileSnapshot> {
     by_key.get(&key).copied()
 }
 
-fn selected_all_done(statuses: &[&BackendFileStatus]) -> bool {
+fn selected_all_done(statuses: &[&FileSnapshot]) -> bool {
     statuses
         .iter()
         .filter(|status| status.selected)
@@ -706,7 +688,7 @@ fn selected_all_done(statuses: &[&BackendFileStatus]) -> bool {
 pub fn maintain(
     entries: &[TorrentEntry],
     live: &Live,
-    backend: &[BackendFileStatus],
+    backend: &[FileSnapshot],
     protect: &Protected,
     usage: DiskUsage,
     limits: &CacheLimits,
@@ -717,9 +699,9 @@ pub fn maintain(
     let mut live = live.clone();
     let mut actions = Vec::new();
     let mut changed = false;
-    let by_key: HashMap<FileKey, &BackendFileStatus> =
+    let by_key: HashMap<FileKey, &FileSnapshot> =
         backend.iter().map(|status| (status.key, status)).collect();
-    let mut by_hash: HashMap<InfoHash, Vec<&BackendFileStatus>> = HashMap::new();
+    let mut by_hash: HashMap<InfoHash, Vec<&FileSnapshot>> = HashMap::new();
     for status in backend {
         by_hash.entry(status.key.hash).or_default().push(status);
     }
@@ -808,7 +790,7 @@ pub fn maintain(
     actions
 }
 
-pub fn on_startup(entries: &[TorrentEntry], cursor: Option<&PlaybackCursor>) -> Vec<Action> {
+pub fn on_startup(entries: &[TorrentEntry], cursor: Option<&Episode>) -> Vec<Action> {
     let mut actions = Vec::new();
     let mut dropped = HashSet::new();
     for entry in entries {
@@ -819,7 +801,7 @@ pub fn on_startup(entries: &[TorrentEntry], cursor: Option<&PlaybackCursor>) -> 
             let Intent::Prefetch { parent } = &file.intent else {
                 continue;
             };
-            let stale = cursor.is_none_or(|c| *parent != c.episode);
+            let stale = cursor.is_none_or(|episode| parent != episode);
             if !stale {
                 continue;
             }
@@ -858,7 +840,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::core::stremio::{Episode, ImdbId};
+    use crate::domain::stremio::{ContentRef, Episode, ImdbId, SourceId};
 
     const NOW: i64 = 1_000_000;
     const A: u8 = b'A';
@@ -987,8 +969,8 @@ mod tests {
         }
     }
 
-    fn status(code: u8, idx: u32, done: bool, selected: bool) -> BackendFileStatus {
-        BackendFileStatus {
+    fn status(code: u8, idx: u32, done: bool, selected: bool) -> FileSnapshot {
+        FileSnapshot {
             key: key(code, idx),
             done,
             selected,
@@ -996,7 +978,7 @@ mod tests {
         }
     }
 
-    fn done(code: u8, idx: u32) -> BackendFileStatus {
+    fn done(code: u8, idx: u32) -> FileSnapshot {
         status(code, idx, true, true)
     }
 
@@ -1007,14 +989,8 @@ mod tests {
         }
     }
 
-    fn cursor(raw: &str) -> PlaybackCursor {
-        PlaybackCursor {
-            kind: StremioType::parse("series").expect("kind"),
-            episode: episode(raw),
-            hash: hash(A),
-            source: SourceId::new("source"),
-            metadata_source: None,
-        }
+    fn cursor(raw: &str) -> Episode {
+        episode(raw)
     }
 
     fn mark(code: u8, idx: u32) -> Action {
@@ -1162,7 +1138,7 @@ mod tests {
             ))
         }
 
-        fn maintenance(&self, backend: &[BackendFileStatus]) -> Vec<Action> {
+        fn maintenance(&self, backend: &[FileSnapshot]) -> Vec<Action> {
             maintain(
                 &self.entries,
                 &self.live,
@@ -1321,7 +1297,7 @@ mod tests {
     #[test]
     #[rustfmt::skip]
     fn s_maint_table() {
-        let rows: Vec<(&str, Scenario, Vec<BackendFileStatus>, Vec<Action>)> = vec![
+        let rows: Vec<(&str, Scenario, Vec<FileSnapshot>, Vec<Action>)> = vec![
             ("mark complete", Scenario { entries: vec![active(K, vec![f(0, 1000).progress(DOWNLOADING).build()])], live: seen(K, 940_001), ..Scenario::default() }, vec![done(K, 0)], vec![mark(K, 0), Action::WakePrefetch]),
             ("backend not done", Scenario { entries: vec![active(K, vec![f(0, 1000).progress(DOWNLOADING).build()])], live: seen(K, 940_001), ..Scenario::default() }, vec![status(K, 0, false, true)], vec![]),
             ("unselected done file", Scenario { entries: vec![active(K, vec![f(0, 1000).progress(DOWNLOADING).build()])], live: seen(K, 940_001), ..Scenario::default() }, vec![status(K, 0, true, false)], vec![]),
@@ -1362,7 +1338,7 @@ mod tests {
     type StartRow = (
         &'static str,
         Vec<TorrentEntry>,
-        Option<PlaybackCursor>,
+        Option<Episode>,
         Vec<Action>,
     );
 
@@ -1584,8 +1560,8 @@ mod tests {
         ];
         for (name, case, status, downloaded, error, peers) in rows {
             let hash = hash(K);
-            let file = BackendFileStatus { key: key(K, 0), done: case.done, selected: true, downloaded: case.backend_downloaded };
-            let backend = BackendTorrentStatus { hash, peers: case.peers, speed: case.speed, stopped: false, phase: case.phase, files: vec![file] };
+            let file = FileSnapshot { key: key(K, 0), done: case.done, selected: true, downloaded: case.backend_downloaded };
+            let backend = TorrentSnapshot { hash, peers: case.peers, speed: case.speed, stopped: false, phase: case.phase, files: vec![file] };
             let view = download_view(DownloadInputs {
                 run: case.run,
                 progress: &case.progress,

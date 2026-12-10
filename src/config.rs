@@ -8,12 +8,12 @@ use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use url::Url;
 
-use crate::core::cache::{CacheLimits, CacheLimitsError};
-use crate::core::prefetch::{Ahead, PrefetchConfig};
-use crate::core::stremio::{
+use crate::domain::cache::{CacheLimits, CacheLimitsError};
+use crate::domain::prefetch::{Ahead, PrefetchConfig};
+use crate::domain::stremio::{
     AddonFlavor, AddonManifest, ManifestUrl, PlayKey, ResourceScope, StreamAddonUrl, StremioType,
 };
-use crate::core::torrent::Tracker;
+use crate::domain::torrent::Tracker;
 use crate::stdx::measure::ByteSize;
 
 #[derive(Clone, Default, Deserialize)]

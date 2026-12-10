@@ -1,3 +1,5 @@
+pub mod ui;
+
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -15,15 +17,14 @@ use axum::response::Response;
 use serde_json::Value;
 use url::Url;
 
-use crate::backend::DownloadBackend;
+use crate::app::{Debrief, PlayResponse, ServiceError};
 use crate::config::Token;
-use crate::core::stremio::{
+use crate::domain::stremio::{
     ContentId, ContentRef, LinkError, Offer, PlayDescriptor, PlayKey, StremioType,
 };
-use crate::core::torrent::InfoHash;
-use crate::service::{Debrief, PlayResponse, ServiceError};
+use crate::domain::torrent::InfoHash;
+use crate::infra::backends::DownloadBackend;
 use crate::stdx::encoding::encode_uri_component;
-use crate::ui;
 
 #[derive(Clone, Debug)]
 pub struct TokenPath(Token);
@@ -516,11 +517,11 @@ async fn streams<B: DownloadBackend>(
 
 fn asset(name: &str, head: bool) -> Response {
     let (content_type, bytes): (&'static str, &'static [u8]) = match name {
-        "logo.png" => ("image/png", include_bytes!("../assets/logo.png")),
-        "icon.svg" => ("image/svg+xml", include_bytes!("../assets/icon.svg")),
+        "logo.png" => ("image/png", include_bytes!("../../assets/logo.png")),
+        "icon.svg" => ("image/svg+xml", include_bytes!("../../assets/icon.svg")),
         _ => (
             "text/css; charset=utf-8",
-            include_bytes!("../assets/style.css"),
+            include_bytes!("../../assets/style.css"),
         ),
     };
     let mut response = bytes_response(StatusCode::OK, content_type, bytes.to_vec(), head);

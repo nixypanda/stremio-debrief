@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 
 use url::Url;
@@ -7,11 +7,11 @@ use url::Url;
 pub mod native;
 pub mod qbittorrent;
 
-use crate::backend::native::NativeBackend;
-use crate::backend::qbittorrent::QbitBackend;
-use crate::core::torrent::{
+use crate::domain::torrent::{
     Availability, ChosenFile, FileIdx, InfoHash, TorrentLayout, TorrentRef,
 };
+use crate::infra::backends::native::NativeBackend;
+use crate::infra::backends::qbittorrent::QbitBackend;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capabilities {
@@ -46,7 +46,7 @@ pub enum Metadata {
     Ready(TorrentLayout),
 }
 
-pub use crate::core::{BackendFileStatus, BackendTorrentStatus, TorrentPhase};
+use crate::domain::TorrentSnapshot;
 
 pub type BackendStream = Pin<Box<dyn tokio::io::AsyncRead + Send>>;
 
@@ -97,9 +97,7 @@ pub trait DownloadBackend: Send + Sync + 'static {
         start: u64,
     ) -> impl Future<Output = Result<Option<BackendStream>, BackendError>> + Send;
 
-    fn status(
-        &self,
-    ) -> impl Future<Output = Result<Vec<BackendTorrentStatus>, BackendError>> + Send;
+    fn status(&self) -> impl Future<Output = Result<Vec<TorrentSnapshot>, BackendError>> + Send;
 
     fn stop(&self, r: &BackendRef) -> impl Future<Output = Result<(), BackendError>> + Send;
 
@@ -203,7 +201,7 @@ impl DownloadBackend for AnyBackend {
         }
     }
 
-    async fn status(&self) -> Result<Vec<BackendTorrentStatus>, BackendError> {
+    async fn status(&self) -> Result<Vec<TorrentSnapshot>, BackendError> {
         match self {
             Self::QBittorrent(backend) => backend.status().await,
             Self::Native(backend) => backend.status().await,
@@ -237,30 +235,4 @@ pub enum BackendError {
     Stopped,
     #[error("info hash already present outside our category")]
     ForeignTorrent,
-}
-
-pub(crate) async fn remove_cache_dir(cache_dir: &Path, hash: InfoHash) -> Result<(), BackendError> {
-    let dir = cache_dir.join(hash.to_string());
-    let metadata = match tokio::fs::symlink_metadata(&dir).await {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(BackendError::Unavailable(error.to_string()));
-        }
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(BackendError::UnsafePath);
-    }
-    let cache = tokio::fs::canonicalize(cache_dir)
-        .await
-        .map_err(|error| BackendError::Unavailable(error.to_string()))?;
-    let resolved = tokio::fs::canonicalize(&dir)
-        .await
-        .map_err(|error| BackendError::Unavailable(error.to_string()))?;
-    if resolved != cache.join(hash.to_string()) {
-        return Err(BackendError::UnsafePath);
-    }
-    tokio::fs::remove_dir_all(&dir)
-        .await
-        .map_err(|error| BackendError::Unavailable(error.to_string()))
 }

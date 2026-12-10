@@ -1,22 +1,20 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use url::Url;
 
-use crate::core::prefetch::{Meta, MetaVideo};
-use crate::core::stremio::{
+use crate::domain::prefetch::{Meta, MetaVideo};
+use crate::domain::stremio::{
     AddonManifest, ContentRef, ManifestUrl, RawFileIdx, RawStreamFields, ResourceScope, SourceId,
     SourceLabel, StreamAddonUrl, StreamCandidate, StreamExtras, StreamTarget, StremioType,
     classify,
 };
-use crate::core::torrent::{FileChoice, MetaInfo, TorrentRef, parse_torrent_file};
+use crate::domain::torrent::{FileChoice, MetaInfo, TorrentRef, parse_torrent_file};
 use crate::stdx::encoding::encode_uri_component;
 
 const STREAM_TIMEOUT: Duration = Duration::from_secs(15);
@@ -29,8 +27,6 @@ const TORRENT_CONCURRENCY: usize = 8;
 const TORRENT_PER_SOURCE: usize = 64;
 const TORRENT_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub struct Addons {
     client: reqwest::Client,
@@ -466,37 +462,9 @@ fn store_error(error: std::io::Error) -> AddonError {
 }
 
 async fn store_torrent(state_dir: &Path, meta: &MetaInfo, bytes: &[u8]) -> Result<(), AddonError> {
-    let dir = state_dir.join("torrents");
-    let mut builder = tokio::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(&dir).await.map_err(store_error)?;
-    let final_path = dir.join(format!("{}.torrent", meta.hash));
-    let temp_path = dir.join(format!(
-        ".{}.{}.tmp",
-        std::process::id(),
-        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    if let Err(error) = write_temp(&temp_path, bytes).await {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(error);
-    }
-    if let Err(error) = tokio::fs::rename(&temp_path, &final_path).await {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(store_error(error));
-    }
-    Ok(())
-}
-
-async fn write_temp(path: &Path, bytes: &[u8]) -> Result<(), AddonError> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(path).await.map_err(store_error)?;
-    file.write_all(bytes).await.map_err(store_error)?;
-    file.sync_all().await.map_err(store_error)
+    crate::infra::persistence::torrent_files::write_torrent_file(state_dir, meta.hash, bytes)
+        .await
+        .map_err(store_error)
 }
 
 fn parse_meta(value: &Value) -> Meta {

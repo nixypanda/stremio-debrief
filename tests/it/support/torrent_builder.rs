@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use sha1::{Digest, Sha1};
-use stremio_debrief::core::torrent::InfoHash;
+use stremio_debrief::domain::torrent::InfoHash;
 
 enum BValue {
     Bytes(Vec<u8>),

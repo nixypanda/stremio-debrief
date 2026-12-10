@@ -3,10 +3,10 @@ use std::time::Duration;
 use axum::http::Method;
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use sha2::{Digest, Sha256};
-use stremio_debrief::backend::BackendError;
-use stremio_debrief::core::cache::{FileProgress, Intent};
-use stremio_debrief::core::torrent::{FileChoice, FileIdx};
-use stremio_debrief::service::{DownloadStatus, PlayBody};
+use stremio_debrief::app::{DownloadStatus, PlayBody};
+use stremio_debrief::domain::cache::{FileProgress, Intent};
+use stremio_debrief::domain::torrent::{FileChoice, FileIdx};
+use stremio_debrief::infra::backends::BackendError;
 use stremio_debrief::stdx::path::RelPath;
 
 use super::support::fake_backend::FakeMethod;

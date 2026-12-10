@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::BackendStream;
+use crate::infra::backends::BackendStream;
 
 impl<B: DownloadBackend> Inner<B> {
     pub(super) fn spawn_direct_producer(

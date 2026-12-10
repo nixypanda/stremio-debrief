@@ -4,12 +4,13 @@ use std::time::Duration;
 
 use reqwest::multipart::{Form, Part};
 use serde_json::{Value, json};
-use stremio_debrief::backend::qbittorrent::QbitBackend;
-use stremio_debrief::backend::{
-    BackendError, BackendRef, DownloadBackend, Locator, Metadata, TorrentPhase, TorrentSource,
-};
-use stremio_debrief::core::torrent::{
+use stremio_debrief::domain::TorrentPhase;
+use stremio_debrief::domain::torrent::{
     Availability, FileChoice, FileIdx, InfoHash, TorrentLayout, TorrentRef, WebSeed as CoreWebSeed,
+};
+use stremio_debrief::infra::backends::qbittorrent::QbitBackend;
+use stremio_debrief::infra::backends::{
+    BackendError, BackendRef, DownloadBackend, Locator, Metadata, TorrentSource,
 };
 use stremio_debrief::stdx::path::RelPath;
 
@@ -1043,7 +1044,7 @@ async fn l3_qbit_round_trip() {
     };
     let exported = backend.export(&r).await.unwrap();
     assert_eq!(
-        stremio_debrief::core::torrent::parse_torrent_file(&exported)
+        stremio_debrief::domain::torrent::parse_torrent_file(&exported)
             .unwrap()
             .hash,
         built.hash

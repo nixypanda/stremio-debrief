@@ -7,19 +7,19 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::header::RANGE;
 use serde_json::Value;
-use stremio_debrief::addons::Addons;
+use stremio_debrief::app::{Debrief, DownloadItem, FreeSpace, Statvfs};
 use stremio_debrief::config::Config;
-use stremio_debrief::core::cache::{Origin, TorrentEntry};
-use stremio_debrief::core::prefetch::PlaybackCursor;
-use stremio_debrief::core::stremio::{
-    ContentId, ContentRef, PlayDescriptor, PlayKey, SourceId, StremioType,
+use stremio_debrief::domain::cache::TorrentEntry;
+use stremio_debrief::domain::prefetch::PlaybackCursor;
+use stremio_debrief::domain::stremio::{
+    ContentId, ContentRef, Origin, PlayDescriptor, PlayKey, SourceId, StremioType,
 };
-use stremio_debrief::core::torrent::{FileChoice, FileIdx, InfoHash, TorrentRef};
-use stremio_debrief::http::router;
-use stremio_debrief::service::{Debrief, DownloadItem, FreeSpace, Statvfs};
+use stremio_debrief::domain::torrent::{FileChoice, FileIdx, InfoHash, TorrentRef};
+use stremio_debrief::infra::addons::Addons;
+use stremio_debrief::infra::persistence::sqlite::Store;
 use stremio_debrief::stdx::encoding::encode_uri_component;
 use stremio_debrief::stdx::path::RelPath;
-use stremio_debrief::store::Store;
+use stremio_debrief::web::router;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -472,7 +472,7 @@ pub fn origin(kind: &str, id: &str) -> Origin {
 
 pub fn descriptor(hash: InfoHash, choice: FileChoice, kind: &str, id: &str) -> PlayDescriptor {
     PlayDescriptor {
-        torrent: stremio_debrief::core::torrent::TorrentRef {
+        torrent: stremio_debrief::domain::torrent::TorrentRef {
             hash,
             choice,
             trackers: Vec::new(),

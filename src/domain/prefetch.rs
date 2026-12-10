@@ -1,13 +1,15 @@
 use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU8;
 
-use crate::backend::BackendFileStatus;
-use crate::core::PREFETCH_RETRY;
-use crate::core::cache::{Action, CachedFile, FileProgress, Intent, RunState, TorrentEntry};
-use crate::core::stremio::{
+use crate::domain::FileSnapshot;
+use crate::domain::PREFETCH_RETRY;
+use crate::domain::cache::{
+    Action, CachedFile, FileProgress, Intent, Protected, RunState, TorrentEntry,
+};
+use crate::domain::stremio::{
     ContentId, ContentRef, Episode, ManifestUrl, PlayDescriptor, SourceId, StremioType,
 };
-use crate::core::torrent::{FileChoice, FileKey, InfoHash, TorrentLayout};
+use crate::domain::torrent::{FileChoice, FileKey, InfoHash, TorrentLayout};
 use crate::stdx::measure::{ByteLen, RangeRequest};
 use crate::stdx::time::Timestamp;
 
@@ -36,6 +38,17 @@ pub struct PlaybackCursor {
     pub hash: InfoHash,
     pub source: SourceId,
     pub metadata_source: Option<ManifestUrl>,
+}
+
+impl Protected {
+    pub fn from_cursor(cursor: &PlaybackCursor, window: &[ContentId]) -> Self {
+        let mut ids: HashSet<ContentId> = window.iter().cloned().collect();
+        ids.insert(ContentId::Episode(cursor.episode.clone()));
+        Self {
+            kind: cursor.kind.clone(),
+            ids,
+        }
+    }
 }
 
 pub fn meaningful(range: &RangeRequest, len: ByteLen) -> bool {
@@ -97,7 +110,7 @@ fn same_content(content: &ContentRef, kind: &StremioType, id: &ContentId) -> boo
 pub fn obsolete_prefetches(
     entries: &[TorrentEntry],
     cursor: Option<&PlaybackCursor>,
-    backend: &[BackendFileStatus],
+    backend: &[FileSnapshot],
 ) -> Vec<Action> {
     let mut actions = Vec::new();
     for entry in entries {
@@ -567,9 +580,9 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::core::cache::{FileFailure, Origin, PeerHints};
-    use crate::core::stremio::{ContentRef, ImdbId};
-    use crate::core::torrent::{FileIdx, MediaType, TorrentRef};
+    use crate::domain::cache::{FileFailure, PeerHints};
+    use crate::domain::stremio::{ContentRef, ImdbId, Origin};
+    use crate::domain::torrent::{FileIdx, MediaType, TorrentRef};
     use crate::stdx::measure::ByteSize;
     use crate::stdx::path::RelPath;
 
@@ -646,8 +659,8 @@ mod tests {
             TorrentEntry::restore(hash(hash_code), PeerHints { trackers: Vec::new(), web_seeds: Vec::new(), private: false }, run, files).expect("non-empty unique files")
         }
 
-        pub fn status(hash_code: u8, idx: u32, done: bool) -> BackendFileStatus {
-            BackendFileStatus { key: key(hash_code, idx), done, selected: true, downloaded: 0 }
+        pub fn status(hash_code: u8, idx: u32, done: bool) -> FileSnapshot {
+            FileSnapshot { key: key(hash_code, idx), done, selected: true, downloaded: 0 }
         }
 
         pub fn chapter_meta(id: Option<&str>, ids: &[&str]) -> Meta {
@@ -744,7 +757,7 @@ mod tests {
         &'static str,
         Vec<TorrentEntry>,
         Option<PlaybackCursor>,
-        Vec<BackendFileStatus>,
+        Vec<FileSnapshot>,
         Vec<Action>,
     );
 
