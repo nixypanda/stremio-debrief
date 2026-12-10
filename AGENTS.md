@@ -13,16 +13,16 @@ Read before changing code:
 ## Commands
 
 ```sh
-nix develop                         # toolchain, sqlite, qbittorrent-nox
-scripts/check.sh                    # fmt --check, clippy -D warnings, check-core, comment quota, cargo test
-cargo test --test it -- --ignored   # L3 (real qBittorrent, librqbit); needs nix develop
-nix build                           # package
-nix flake check
+just shell     # nix develop: toolchain, sqlite, qbittorrent-nox
+just check     # scripts/check.sh: fmt --check, clippy -D warnings, check-core, comment quota, cargo test
+just test-l3   # cargo test --test it -- --ignored (real qBittorrent, librqbit); needs nix develop
+just build-nix # nix build: package
+just check-nix # nix flake check
 ```
 
-`scripts/check.sh` must pass before work counts as done. L3 tests are slow
-and `#[ignore]`d; run them when you touch `src/infra/backends/`, `app/` or the HTTP
-contract.
+`just check` must pass before work counts as done (it runs
+`scripts/check.sh`). L3 tests are slow and `#[ignore]`d; run `just test-l3`
+when you touch `src/infra/backends/`, `app/` or the HTTP contract.
 
 ## Hard rules
 

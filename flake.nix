@@ -15,13 +15,14 @@
       aws-lc-system = pkgs: import ./nix/aws-lc-system.nix { inherit pkgs; };
     in
     {
-      formatter = forAllSystems (pkgs: pkgs.nixfmt);
+      formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
             cargo
             clippy
+            just
             nixfmt
             pkg-config
             qbittorrent-nox
