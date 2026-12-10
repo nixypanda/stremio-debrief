@@ -7,12 +7,13 @@ use stremio_debrief::backend::{
     AnyBackend, BackendError, BackendRef, DownloadBackend, Locator, Metadata, TorrentSource,
 };
 use stremio_debrief::config::Config;
-use stremio_debrief::core::stremio::{PlayKey, encode_uri_component};
+use stremio_debrief::core::stremio::PlayKey;
 use stremio_debrief::core::torrent::{
     FileChoice, FileIdx, InfoHash, TorrentLayout, TorrentRef, Tracker,
 };
 use stremio_debrief::http::router;
 use stremio_debrief::service::Debrief;
+use stremio_debrief::stdx::encoding::encode_uri_component;
 use stremio_debrief::store::Store;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;

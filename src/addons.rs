@@ -14,9 +14,10 @@ use crate::core::prefetch::{Meta, MetaVideo};
 use crate::core::stremio::{
     AddonManifest, ContentRef, ManifestUrl, RawFileIdx, RawStreamFields, ResourceScope, SourceId,
     SourceLabel, StreamAddonUrl, StreamCandidate, StreamExtras, StreamTarget, StremioType,
-    classify, encode_uri_component,
+    classify,
 };
 use crate::core::torrent::{FileChoice, MetaInfo, TorrentRef, parse_torrent_file};
+use crate::stdx::encoding::encode_uri_component;
 
 const STREAM_TIMEOUT: Duration = Duration::from_secs(15);
 const META_TIMEOUT: Duration = Duration::from_secs(15);

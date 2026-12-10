@@ -3,15 +3,15 @@ use std::fmt;
 use std::str::FromStr;
 
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
-use hmac::{Hmac, KeyInit, Mac};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
-use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use url::Url;
 
 use crate::core::cache::Origin;
-use crate::core::torrent::{ByteLen, FileChoice, FileIdx, InfoHash, TorrentRef, Tracker, WebSeed};
+use crate::core::torrent::{FileChoice, FileIdx, InfoHash, TorrentRef, Tracker, WebSeed};
+use crate::stdx::encoding::{decode_base64_lenient, hex_value, sign};
+use crate::stdx::measure::ByteLen;
 
 pub const CACHE_NAME: &str = "Stremio Debrief";
 pub const CACHED_LABEL: &str = "Cached";
@@ -32,30 +32,6 @@ const DEBRID_KEYS: [&str; 9] = [
     "torbox",
     "debridoptions",
 ];
-
-const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-
-fn uri_unescaped(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
-        )
-}
-
-pub fn encode_uri_component(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        if uri_unescaped(byte) {
-            out.push(char::from(byte));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX_UPPER[usize::from(byte >> 4)]));
-            out.push(char::from(HEX_UPPER[usize::from(byte & 0x0f)]));
-        }
-    }
-    out
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct StremioType(String);
@@ -239,10 +215,6 @@ impl StreamAddonUrl {
             manifest: AddonManifest::default_stream(),
         })
     }
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    char::from(byte).to_digit(16).map(|digit| digit as u8)
 }
 
 fn percent_decode(mut raw: Vec<u8>) -> Vec<u8> {
@@ -722,27 +694,6 @@ impl fmt::Debug for PlayKey {
     }
 }
 
-fn sign(key: &[u8], message: &[u8]) -> Vec<u8> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts a key of any length");
-    mac.update(message);
-    mac.finalize().into_bytes().to_vec()
-}
-
-fn decode_base64_lenient(raw: &str) -> Result<Vec<u8>, LinkError> {
-    let trimmed = raw.trim_end_matches('=');
-    let normalized: Vec<u8> = trimmed
-        .bytes()
-        .map(|byte| match byte {
-            b'-' => b'+',
-            b'_' => b'/',
-            other => other,
-        })
-        .collect();
-    STANDARD_NO_PAD
-        .decode(normalized)
-        .map_err(|_| LinkError::Malformed)
-}
-
 #[derive(serde::Serialize)]
 struct DescriptorJson<'a> {
     #[serde(rename = "infoHash")]
@@ -812,7 +763,7 @@ impl PlayDescriptor {
         if expected.as_bytes().ct_eq(signature.as_bytes()).unwrap_u8() == 0 {
             return Err(LinkError::BadSignature);
         }
-        let bytes = decode_base64_lenient(payload)?;
+        let bytes = decode_base64_lenient(payload).ok_or(LinkError::Malformed)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| LinkError::Malformed)?;
         let value: Value = serde_json::from_str(text).map_err(|_| LinkError::Malformed)?;
         if value.is_null() {
@@ -919,7 +870,11 @@ pub enum AddonUrlError {
 
 #[cfg(test)]
 mod tests {
+    use hmac::Hmac;
+    use hmac::KeyInit;
+    use hmac::Mac;
     use serde_json::json;
+    use sha2::Sha256;
 
     use super::*;
 
@@ -1604,25 +1559,5 @@ mod tests {
         assert!(explicit.torrent.private, "LE-private");
         let seeds = PlayDescriptor::decode(&signed_value(json!({ "infoHash": h, "webSeeds": ["https://w/1", "https://w/1"] })), &key()).unwrap();
         assert_eq!(seeds.torrent.web_seeds, vec![WebSeed::parse("https://w/1").unwrap()], "LE-webSeeds");
-    }
-
-    #[test]
-    fn s_encode_uri_component_table() {
-        let cases: &[(&str, &str)] = &[
-            ("video", "video"),
-            ("a b", "a%20b"),
-            ("é", "%C3%A9"),
-            ("😀", "%F0%9F%98%80"),
-            ("a/b\\c", "a%2Fb%5Cc"),
-            ("!'()*-._~", "!'()*-._~"),
-            (":", "%3A"),
-            ("+", "%2B"),
-            ("%", "%25"),
-            ("\0", "%00"),
-            ("电影.mkv", "%E7%94%B5%E5%BD%B1.mkv"),
-        ];
-        for (raw, expected) in cases {
-            assert_eq!(encode_uri_component(raw), *expected, "{raw:?}");
-        }
     }
 }

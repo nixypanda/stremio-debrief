@@ -38,10 +38,11 @@ src/
   main.rs         CLI/env → Config → store, backend, addons → Debrief::start → serve
   lib.rs          module declarations only
   core/           pure
-    torrent.rs    identity, layout, pieces, ranges, .torrent/magnet parsing, bencode reader
+    torrent.rs    identity, layout, pieces, .torrent/magnet parsing
     stremio.rs    content ids, addons, stream classification and ordering, signed play links
     cache.rs      cache model, admission, eviction, maintenance, startup actions
     prefetch.rs   playback cursor, episode order, prefetch state machine
+  stdx/          pure generic: collections, time, measures/ranges, safe paths, encoding, bencode
   config.rs       RawConfig (serde) → Config
   backend/        DownloadBackend trait + AnyBackend; qbittorrent.rs; native.rs
   addons.rs       manifests, /stream, /meta, .torrent download; DTO → core types

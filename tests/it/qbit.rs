@@ -9,9 +9,9 @@ use stremio_debrief::backend::{
     BackendError, BackendRef, DownloadBackend, Locator, Metadata, TorrentPhase, TorrentSource,
 };
 use stremio_debrief::core::torrent::{
-    Availability, FileChoice, FileIdx, InfoHash, RelPath, TorrentLayout, TorrentRef,
-    WebSeed as CoreWebSeed,
+    Availability, FileChoice, FileIdx, InfoHash, TorrentLayout, TorrentRef, WebSeed as CoreWebSeed,
 };
+use stremio_debrief::stdx::path::RelPath;
 
 use crate::support::RecordedRequest;
 use crate::support::Reply;

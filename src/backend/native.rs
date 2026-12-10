@@ -22,9 +22,10 @@ use crate::backend::{
     DownloadBackend, Locator, Metadata, TorrentPhase, TorrentSource, remove_cache_dir,
 };
 use crate::core::torrent::{
-    Availability, ChosenFile, FileIdx, FileKey, InfoHash, RelPath, TorrentLayout, TorrentRef,
+    Availability, ChosenFile, FileIdx, FileKey, InfoHash, TorrentLayout, TorrentRef,
     parse_torrent_file,
 };
+use crate::stdx::path::RelPath;
 
 #[derive(Clone, Debug)]
 pub struct NativeOptions {
@@ -783,7 +784,7 @@ impl DownloadBackend for NativeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::torrent::RelPath;
+    use crate::stdx::path::RelPath;
 
     fn hash() -> InfoHash {
         "0123456789abcdef0123456789abcdef01234567".parse().unwrap()

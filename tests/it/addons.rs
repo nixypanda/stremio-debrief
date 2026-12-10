@@ -7,11 +7,12 @@ use stremio_debrief::addons::{AddonError, Addons};
 use stremio_debrief::core::prefetch::{Meta, MetaVideo};
 use stremio_debrief::core::stremio::{
     AddonFlavor, AddonManifest, ContentRef, ManifestUrl, ResourceScope, SourceId, SourceLabel,
-    StreamAddonUrl, StreamCandidate, StremioType, encode_uri_component,
+    StreamAddonUrl, StreamCandidate, StremioType,
 };
 use stremio_debrief::core::torrent::{
     FileChoice, FileIdx, InfoHash, Tracker, WebSeed, parse_torrent_file,
 };
+use stremio_debrief::stdx::encoding::encode_uri_component;
 
 use crate::support::mock_addon::MockAddon;
 use crate::support::{Gate, Reply};

@@ -23,10 +23,9 @@ use crate::backend::{
     Metadata, TorrentPhase, TorrentSource,
 };
 use crate::config::Config;
-use crate::core::Timestamp;
 use crate::core::cache::{
-    self, Action, AdmissionStep, ByteSize, CachedFile, DiskUsage, FileFailure, FileProgress,
-    Intent, Live, PeerHints, Protected, RunState, TorrentEntry,
+    self, Action, AdmissionStep, CachedFile, DiskUsage, FileFailure, FileProgress, Intent, Live,
+    PeerHints, Protected, RunState, TorrentEntry,
 };
 use crate::core::prefetch::{self, CursorChange, PlaybackCursor, Prefetch, PrefetchStep};
 use crate::core::stremio::{
@@ -34,9 +33,12 @@ use crate::core::stremio::{
     StremioType,
 };
 use crate::core::torrent::{
-    Availability, ByteLen, ChosenFile, FileChoice, FileIdx, FileKey, InfoHash, PieceMap,
-    RangeRequest, TorrentLayout, TorrentRef,
+    Availability, ChosenFile, FileChoice, FileIdx, FileKey, InfoHash, PieceMap, TorrentLayout,
+    TorrentRef,
 };
+use crate::stdx::encoding::encode_uri_component;
+use crate::stdx::measure::{ByteLen, ByteSize, RangeRequest};
+use crate::stdx::time::{OrphanDecision, Timestamp, orphan_decision};
 use crate::store::{Store, StoreError};
 
 mod maintenance;
@@ -417,7 +419,7 @@ fn play_headers(filename: &str, media: &str, len: ByteLen, range: RangeRequest) 
         CONTENT_DISPOSITION,
         HeaderValue::from_str(&format!(
             "inline; filename*=UTF-8''{}",
-            stremio::encode_uri_component(filename)
+            encode_uri_component(filename)
         ))
         .expect("a percent-encoded name is valid ASCII"),
     );

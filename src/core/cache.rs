@@ -1,26 +1,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
+use crate::core::IDLE_GRACE;
 use crate::core::prefetch::PlaybackCursor;
 use crate::core::stremio::{ContentId, ContentRef, SourceId, StremioType};
-use crate::core::torrent::{
-    ByteLen, FileIdx, FileKey, InfoHash, MediaType, RelPath, Tracker, WebSeed,
-};
+use crate::core::torrent::{FileIdx, FileKey, InfoHash, MediaType, Tracker, WebSeed};
 use crate::core::{BackendFileStatus, BackendTorrentStatus, TorrentPhase};
-use crate::core::{IDLE_GRACE, Timestamp};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ByteSize(u64);
-
-impl ByteSize {
-    pub fn new(bytes: u64) -> Self {
-        Self(bytes)
-    }
-
-    pub fn get(self) -> u64 {
-        self.0
-    }
-}
+use crate::stdx::collections::{NonEmpty, NonEmptyMap};
+use crate::stdx::measure::{ByteLen, ByteSize};
+use crate::stdx::path::RelPath;
+use crate::stdx::time::Timestamp;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Origin {
@@ -94,30 +83,6 @@ pub fn promoted_intent(current: Option<&Intent>, meaningful: bool) -> Intent {
         Intent::Playback
     } else {
         current.cloned().unwrap_or(Intent::Playback)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OrphanDecision {
-    Tracked,
-    Observe,
-    Wait,
-    Reclaim,
-}
-
-pub fn orphan_decision(
-    tracked: bool,
-    access: Option<Timestamp>,
-    at: Timestamp,
-    idle: Duration,
-) -> OrphanDecision {
-    if tracked {
-        return OrphanDecision::Tracked;
-    }
-    match access {
-        None => OrphanDecision::Observe,
-        Some(stamp) if at.since(stamp) > idle => OrphanDecision::Reclaim,
-        Some(_) => OrphanDecision::Wait,
     }
 }
 
@@ -218,43 +183,6 @@ pub struct PeerHints {
 }
 
 #[derive(Clone, Debug)]
-pub struct NonEmptyMap<K, V>(BTreeMap<K, V>);
-
-impl<K: Ord, V> NonEmptyMap<K, V> {
-    fn new(map: BTreeMap<K, V>) -> Option<Self> {
-        if map.is_empty() {
-            None
-        } else {
-            Some(Self(map))
-        }
-    }
-
-    fn get(&self, key: &K) -> Option<&V> {
-        self.0.get(key)
-    }
-
-    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        self.0.get_mut(key)
-    }
-
-    fn insert(&mut self, key: K, value: V) -> Option<V> {
-        self.0.insert(key, value)
-    }
-
-    fn remove(&mut self, key: &K) -> Option<V> {
-        self.0.remove(key)
-    }
-
-    fn values(&self) -> impl Iterator<Item = &V> {
-        self.0.values()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-#[derive(Clone, Debug)]
 pub struct TorrentEntry {
     hash: InfoHash,
     peers: PeerHints,
@@ -287,11 +215,11 @@ impl TorrentEntry {
     }
 
     pub fn files(&self) -> impl Iterator<Item = &CachedFile> {
-        self.files.0.values()
+        self.files.values()
     }
 
     pub fn file(&self, idx: FileIdx) -> Option<&CachedFile> {
-        self.files.0.get(&idx)
+        self.files.get(&idx)
     }
 
     pub fn restore(
@@ -336,9 +264,19 @@ impl TorrentEntry {
         self
     }
 
-    pub fn without_file(mut self, idx: FileIdx) -> Option<Self> {
-        self.files.remove(&idx);
-        (!self.files.is_empty()).then_some(self)
+    pub fn without_file(self, idx: FileIdx) -> Option<Self> {
+        let Self {
+            hash,
+            peers,
+            run,
+            files,
+        } = self;
+        files.into_remove(&idx).1.map(|files| Self {
+            hash,
+            peers,
+            run,
+            files,
+        })
     }
 
     pub fn complete(&self) -> bool {
@@ -346,7 +284,7 @@ impl TorrentEntry {
     }
 
     pub fn allocated(&self) -> ByteSize {
-        ByteSize(self.files.values().map(|f| f.len.get()).sum())
+        ByteSize::new(self.files.values().map(|f| f.len.get()).sum())
     }
 }
 
@@ -454,27 +392,6 @@ impl Protected {
 
     fn matches(&self, origin: &Origin) -> bool {
         origin.content.kind == self.kind && self.ids.contains(&origin.content.id)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct NonEmpty<T>(Vec<T>);
-
-impl<T> NonEmpty<T> {
-    pub fn new(items: Vec<T>) -> Option<Self> {
-        if items.is_empty() {
-            None
-        } else {
-            Some(Self(items))
-        }
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = &T> {
-        self.0.iter()
-    }
-
-    pub fn into_vec(self) -> Vec<T> {
-        self.0
     }
 }
 
@@ -1683,21 +1600,6 @@ mod tests {
             assert_eq!(view.error.as_deref(), error, "{name}");
             assert_eq!(view.peers, peers, "{name}");
             assert_eq!(view.progress, downloaded as f64 / 1000.0, "{name}");
-        }
-    }
-
-    #[test]
-    fn s_orphan_decision_table() {
-        let at = ts(1_000_000);
-        let idle = Duration::from_secs(60);
-        let rows = [
-            (true, None, OrphanDecision::Tracked),
-            (false, None, OrphanDecision::Observe),
-            (false, Some(ts(940_000)), OrphanDecision::Wait),
-            (false, Some(ts(939_999)), OrphanDecision::Reclaim),
-        ];
-        for (tracked, access, expected) in rows {
-            assert_eq!(orphan_decision(tracked, access, at, idle), expected);
         }
     }
 }

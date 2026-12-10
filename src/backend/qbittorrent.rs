@@ -11,9 +11,10 @@ use crate::backend::{
     DownloadBackend, Locator, Metadata, TorrentPhase, TorrentSource, remove_cache_dir,
 };
 use crate::core::torrent::{
-    Availability, ChosenFile, FileIdx, FileKey, InfoHash, PieceMap, RelPath, TorrentLayout,
-    TorrentRef, Tracker, WebSeed,
+    Availability, ChosenFile, FileIdx, FileKey, InfoHash, PieceMap, TorrentLayout, TorrentRef,
+    Tracker, WebSeed,
 };
+use crate::stdx::path::RelPath;
 
 const DEFAULT_CATEGORY: &str = "stremio-debrief";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);

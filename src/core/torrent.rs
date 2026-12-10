@@ -1,14 +1,18 @@
-use std::collections::HashSet;
 use std::fmt;
-use std::hash::Hash;
 use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 
 use data_encoding::{BASE32_NOPAD, HEXLOWER, HEXLOWER_PERMISSIVE};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use url::Url;
+
+use crate::stdx::bencode::{BNode, Decoder};
+use crate::stdx::collections::unique;
+use crate::stdx::encoding::hex_value;
+use crate::stdx::measure::{ByteLen, ByteRange};
+use crate::stdx::path::{RelPath, RelPathError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -56,29 +60,6 @@ impl From<InfoHash> for String {
     fn from(value: InfoHash) -> Self {
         value.to_string()
     }
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn unique<T, K>(items: impl IntoIterator<Item = T>, key: impl Fn(&T) -> K) -> Vec<T>
-where
-    K: Eq + Hash,
-{
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for item in items {
-        if seen.insert(key(&item)) {
-            out.push(item);
-        }
-    }
-    out
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -161,64 +142,6 @@ impl TorrentRef {
         );
         self.web_seeds = web_seeds;
         self.private |= other.private;
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RelPath(PathBuf);
-
-impl RelPath {
-    pub fn parse(raw: &str) -> Result<Self, RelPathError> {
-        Self::from_components(raw.split('/'))
-    }
-
-    pub fn from_components<I, S>(components: I) -> Result<Self, RelPathError>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let mut path = PathBuf::new();
-        for raw in components {
-            for component in raw.as_ref().split('/') {
-                if component.contains('\0') || component == ".." {
-                    return Err(RelPathError::Unsafe);
-                }
-                if component.is_empty() || component == "." {
-                    continue;
-                }
-                path.push(component);
-            }
-        }
-        if path.as_os_str().is_empty() {
-            Err(RelPathError::Empty)
-        } else {
-            Ok(Self(path))
-        }
-    }
-
-    pub fn as_path(&self) -> &Path {
-        &self.0
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum RelPathError {
-    #[error("empty path")]
-    Empty,
-    #[error("unsafe path")]
-    Unsafe,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ByteLen(NonZeroU64);
-
-impl ByteLen {
-    pub fn new(value: u64) -> Option<Self> {
-        NonZeroU64::new(value).map(Self)
-    }
-
-    pub fn get(self) -> u64 {
-        self.0.get()
     }
 }
 
@@ -470,72 +393,6 @@ impl MediaType {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ByteRange {
-    start: u64,
-    end: u64,
-}
-
-impl ByteRange {
-    pub fn start(&self) -> u64 {
-        self.start
-    }
-
-    pub fn end(&self) -> u64 {
-        self.end
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RangeRequest {
-    Whole(ByteRange),
-    Partial(ByteRange),
-}
-
-const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
-
-impl RangeRequest {
-    pub fn parse(header: Option<&str>, len: ByteLen) -> Result<Self, Unsatisfiable> {
-        let size = len.get();
-        let Some(header) = header.filter(|header| !header.is_empty()) else {
-            return Ok(Self::Whole(ByteRange {
-                start: 0,
-                end: size - 1,
-            }));
-        };
-        let rest = header.strip_prefix("bytes=").ok_or(Unsatisfiable)?;
-        let (first, second) = rest.split_once('-').ok_or(Unsatisfiable)?;
-        if !first.bytes().all(|b| b.is_ascii_digit()) || !second.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(Unsatisfiable);
-        }
-        if first.is_empty() && second.is_empty() {
-            return Err(Unsatisfiable);
-        }
-        let start = if first.is_empty() {
-            let suffix = second.parse::<u64>().unwrap_or(u64::MAX);
-            size.saturating_sub(suffix)
-        } else {
-            first.parse::<u64>().map_err(|_| Unsatisfiable)?
-        };
-        let end = if !first.is_empty() && !second.is_empty() {
-            second
-                .parse::<u64>()
-                .map(|value| value.min(size - 1))
-                .unwrap_or(size - 1)
-        } else {
-            size - 1
-        };
-        if start > MAX_SAFE_INTEGER || end > MAX_SAFE_INTEGER {
-            return Err(Unsatisfiable);
-        }
-        if start >= size || end < start {
-            return Err(Unsatisfiable);
-        }
-        Ok(Self::Partial(ByteRange { start, end }))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FilePieces {
     piece_len: NonZeroU64,
     offset: u64,
@@ -549,8 +406,8 @@ impl FilePieces {
 
     pub fn pieces_for(&self, r: ByteRange) -> std::ops::RangeInclusive<u32> {
         let piece_len = u128::from(self.piece_len.get());
-        let first = (u128::from(self.offset) + u128::from(r.start)) / piece_len;
-        let last = (u128::from(self.offset) + u128::from(r.end)) / piece_len;
+        let first = (u128::from(self.offset) + u128::from(r.start())) / piece_len;
+        let last = (u128::from(self.offset) + u128::from(r.end())) / piece_len;
         let first = u32::try_from(first).expect("piece index fits u32 by layout");
         let last = u32::try_from(last).expect("piece index fits u32 by layout");
         first..=last
@@ -566,10 +423,7 @@ pub struct PieceMap {
 impl PieceMap {
     pub fn new(geometry: FilePieces, have: Vec<bool>) -> Result<Self, PieceMapError> {
         let last = *geometry
-            .pieces_for(ByteRange {
-                start: 0,
-                end: geometry.len.get() - 1,
-            })
+            .pieces_for(ByteRange::new(0, geometry.len.get() - 1))
             .end();
         let needed = usize::try_from(last)
             .ok()
@@ -637,58 +491,6 @@ pub struct TorrentRefParts {
     pub filename_hint: Option<String>,
 }
 
-const MAX_DEPTH: u32 = 100;
-
-enum BValue<'a> {
-    Int(i128),
-    Bytes(&'a [u8]),
-    List(Vec<BNode<'a>>),
-    Dict(Vec<(Vec<u8>, BNode<'a>)>),
-}
-
-struct BNode<'a> {
-    value: BValue<'a>,
-    start: usize,
-    end: usize,
-}
-
-impl<'a> BNode<'a> {
-    fn as_dict(&self) -> Option<&[(Vec<u8>, BNode<'a>)]> {
-        match &self.value {
-            BValue::Dict(entries) => Some(entries),
-            _ => None,
-        }
-    }
-
-    fn as_list(&self) -> Option<&[BNode<'a>]> {
-        match &self.value {
-            BValue::List(items) => Some(items),
-            _ => None,
-        }
-    }
-
-    fn as_bytes(&self) -> Option<&'a [u8]> {
-        match &self.value {
-            BValue::Bytes(bytes) => Some(*bytes),
-            _ => None,
-        }
-    }
-
-    fn as_int(&self) -> Option<i128> {
-        match &self.value {
-            BValue::Int(value) => Some(*value),
-            _ => None,
-        }
-    }
-
-    fn truthy(&self) -> bool {
-        match &self.value {
-            BValue::Int(value) => *value != 0,
-            _ => true,
-        }
-    }
-}
-
 fn entry<'a, 'b>(entries: &'b [(Vec<u8>, BNode<'a>)], key: &[u8]) -> Option<&'b BNode<'a>> {
     entries
         .iter()
@@ -697,127 +499,8 @@ fn entry<'a, 'b>(entries: &'b [(Vec<u8>, BNode<'a>)], key: &[u8]) -> Option<&'b 
         .map(|(_, node)| node)
 }
 
-struct Decoder<'a> {
-    input: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Decoder<'a> {
-    fn new(input: &'a [u8]) -> Self {
-        Self { input, pos: 0 }
-    }
-
-    fn byte(&self) -> Option<u8> {
-        self.input.get(self.pos).copied()
-    }
-
-    fn parse(&mut self, depth: u32) -> Result<BNode<'a>, TorrentFileError> {
-        if depth > MAX_DEPTH {
-            return Err(TorrentFileError::InvalidBencode);
-        }
-        let start = self.pos;
-        match self.byte() {
-            Some(b'i') => self.integer(start),
-            Some(b'l') => self.list(start, depth),
-            Some(b'd') => self.dict(start, depth),
-            Some(b'0'..=b'9') => self.bytes(start),
-            _ => Err(TorrentFileError::InvalidBencode),
-        }
-    }
-
-    fn integer(&mut self, start: usize) -> Result<BNode<'a>, TorrentFileError> {
-        self.pos += 1;
-        let rest = self
-            .input
-            .get(self.pos..)
-            .ok_or(TorrentFileError::InvalidBencode)?;
-        let end = rest
-            .iter()
-            .position(|byte| *byte == b'e')
-            .ok_or(TorrentFileError::InvalidBencode)?;
-        let digits = rest.get(..end).ok_or(TorrentFileError::InvalidBencode)?;
-        let text = std::str::from_utf8(digits).map_err(|_| TorrentFileError::InvalidBencode)?;
-        let value = text
-            .parse::<i128>()
-            .map_err(|_| TorrentFileError::InvalidBencode)?;
-        self.pos += end + 1;
-        Ok(BNode {
-            value: BValue::Int(value),
-            start,
-            end: self.pos,
-        })
-    }
-
-    fn bytes(&mut self, start: usize) -> Result<BNode<'a>, TorrentFileError> {
-        let mut len: usize = 0;
-        loop {
-            let byte = self.byte().ok_or(TorrentFileError::InvalidBencode)?;
-            self.pos += 1;
-            match byte {
-                b':' => break,
-                b'0'..=b'9' => {
-                    len = len
-                        .checked_mul(10)
-                        .and_then(|value| value.checked_add(usize::from(byte - b'0')))
-                        .ok_or(TorrentFileError::InvalidBencode)?;
-                }
-                _ => return Err(TorrentFileError::InvalidBencode),
-            }
-        }
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or(TorrentFileError::InvalidBencode)?;
-        let value = self
-            .input
-            .get(self.pos..end)
-            .ok_or(TorrentFileError::InvalidBencode)?;
-        self.pos = end;
-        Ok(BNode {
-            value: BValue::Bytes(value),
-            start,
-            end,
-        })
-    }
-
-    fn list(&mut self, start: usize, depth: u32) -> Result<BNode<'a>, TorrentFileError> {
-        self.pos += 1;
-        let mut items = Vec::new();
-        loop {
-            if self.byte() == Some(b'e') {
-                self.pos += 1;
-                break;
-            }
-            items.push(self.parse(depth + 1)?);
-        }
-        Ok(BNode {
-            value: BValue::List(items),
-            start,
-            end: self.pos,
-        })
-    }
-
-    fn dict(&mut self, start: usize, depth: u32) -> Result<BNode<'a>, TorrentFileError> {
-        self.pos += 1;
-        let mut entries = Vec::new();
-        loop {
-            if self.byte() == Some(b'e') {
-                self.pos += 1;
-                break;
-            }
-            let key = self.parse(depth + 1)?;
-            let BValue::Bytes(key) = key.value else {
-                return Err(TorrentFileError::InvalidBencode);
-            };
-            let value = self.parse(depth + 1)?;
-            entries.push((key.to_vec(), value));
-        }
-        Ok(BNode {
-            value: BValue::Dict(entries),
-            start,
-            end: self.pos,
-        })
-    }
+fn truthy(node: &BNode<'_>) -> bool {
+    node.as_int().is_none_or(|value| value != 0)
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -825,38 +508,35 @@ fn text(bytes: &[u8]) -> String {
 }
 
 fn path_components(node: &BNode<'_>) -> Result<Vec<String>, TorrentFileError> {
-    match &node.value {
-        BValue::Bytes(bytes) => Ok(vec![text(bytes)]),
-        BValue::List(items) => items
-            .iter()
-            .map(|item| {
-                item.as_bytes()
-                    .map(text)
-                    .ok_or(TorrentFileError::InvalidLayout)
-            })
-            .collect(),
-        _ => Err(TorrentFileError::InvalidLayout),
+    if let Some(bytes) = node.as_bytes() {
+        return Ok(vec![text(bytes)]);
     }
+    node.as_list()
+        .ok_or(TorrentFileError::InvalidLayout)?
+        .iter()
+        .map(|item| {
+            item.as_bytes()
+                .map(text)
+                .ok_or(TorrentFileError::InvalidLayout)
+        })
+        .collect()
 }
-
 fn torrent_trackers(top: &[(Vec<u8>, BNode<'_>)]) -> Result<Vec<Tracker>, TorrentFileError> {
     let mut raw: Vec<&[u8]> = Vec::new();
-    match entry(top, b"announce-list").map(|node| &node.value) {
-        Some(BValue::List(tiers)) if !tiers.is_empty() => {
-            for tier in tiers {
-                let urls = tier.as_list().ok_or(TorrentFileError::InvalidTrackerList)?;
-                for url in urls {
-                    if let Some(bytes) = url.as_bytes() {
-                        raw.push(bytes);
-                    }
+    let tiers = entry(top, b"announce-list")
+        .and_then(|node| node.as_list())
+        .filter(|tiers| !tiers.is_empty());
+    if let Some(tiers) = tiers {
+        for tier in tiers {
+            let urls = tier.as_list().ok_or(TorrentFileError::InvalidTrackerList)?;
+            for url in urls {
+                if let Some(bytes) = url.as_bytes() {
+                    raw.push(bytes);
                 }
             }
         }
-        _ => {
-            if let Some(bytes) = entry(top, b"announce").and_then(|node| node.as_bytes()) {
-                raw.push(bytes);
-            }
-        }
+    } else if let Some(bytes) = entry(top, b"announce").and_then(|node| node.as_bytes()) {
+        raw.push(bytes);
     }
     Ok(unique(
         raw.into_iter()
@@ -867,20 +547,17 @@ fn torrent_trackers(top: &[(Vec<u8>, BNode<'_>)]) -> Result<Vec<Tracker>, Torren
 
 fn torrent_web_seeds(top: &[(Vec<u8>, BNode<'_>)]) -> Vec<WebSeed> {
     let mut raw: Vec<&[u8]> = Vec::new();
-    match entry(top, b"url-list").map(|node| &node.value) {
-        Some(BValue::Bytes(bytes)) => {
-            if !bytes.is_empty() {
+    let node = entry(top, b"url-list");
+    if let Some(bytes) = node.and_then(|node| node.as_bytes()) {
+        if !bytes.is_empty() {
+            raw.push(bytes);
+        }
+    } else if let Some(items) = node.and_then(|node| node.as_list()) {
+        for item in items {
+            if let Some(bytes) = item.as_bytes() {
                 raw.push(bytes);
             }
         }
-        Some(BValue::List(items)) => {
-            for item in items {
-                if let Some(bytes) = item.as_bytes() {
-                    raw.push(bytes);
-                }
-            }
-        }
-        _ => {}
     }
     unique(
         raw.into_iter()
@@ -890,16 +567,19 @@ fn torrent_web_seeds(top: &[(Vec<u8>, BNode<'_>)]) -> Vec<WebSeed> {
 }
 
 pub fn parse_torrent_file(bytes: &[u8]) -> Result<MetaInfo, TorrentFileError> {
-    let root = Decoder::new(bytes).parse(0)?;
+    let root = Decoder::new(bytes)
+        .parse(0)
+        .map_err(|_| TorrentFileError::InvalidBencode)?;
     let top = root.as_dict().ok_or(TorrentFileError::InvalidBencode)?;
     let info_node = entry(top, b"info").ok_or(TorrentFileError::MissingInfo)?;
     let info = info_node.as_dict().ok_or(TorrentFileError::MissingInfo)?;
+    let (info_start, info_end) = info_node.span();
     let raw_info = bytes
-        .get(info_node.start..info_node.end)
+        .get(info_start..info_end)
         .ok_or(TorrentFileError::MissingInfo)?;
     let hash = InfoHash(Sha1::digest(raw_info).into());
     let name_node = match entry(info, b"name.utf-8") {
-        Some(node) if node.truthy() => node,
+        Some(node) if truthy(node) => node,
         _ => entry(info, b"name").ok_or(TorrentFileError::InvalidLayout)?,
     };
     let name = text(
@@ -929,7 +609,7 @@ pub fn parse_torrent_file(bytes: &[u8]) -> Result<MetaInfo, TorrentFileError> {
                 .and_then(|value| u64::try_from(value).ok())
                 .ok_or(TorrentFileError::InvalidLayout)?;
             let path_node = match entry(dict, b"path.utf-8") {
-                Some(node) if node.truthy() => node,
+                Some(node) if truthy(node) => node,
                 _ => entry(dict, b"path").ok_or(TorrentFileError::InvalidLayout)?,
             };
             let components = path_components(path_node)?;
@@ -954,7 +634,7 @@ pub fn parse_torrent_file(bytes: &[u8]) -> Result<MetaInfo, TorrentFileError> {
         TorrentLayout::new(piece_len, files).map_err(|_| TorrentFileError::InvalidLayout)?;
     let trackers = torrent_trackers(top)?;
     let web_seeds = torrent_web_seeds(top);
-    let private = entry(info, b"private").is_some_and(|node| node.truthy());
+    let private = entry(info, b"private").is_some_and(truthy);
     Ok(MetaInfo {
         hash,
         layout,
@@ -1089,10 +769,6 @@ pub enum ChooseError {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("range not satisfiable")]
-pub struct Unsatisfiable;
-
-#[derive(Debug, thiserror::Error)]
 pub enum PieceMapError {
     #[error("piece map does not cover the file")]
     Incomplete,
@@ -1148,7 +824,7 @@ mod tests {
     }
 
     fn range(start: u64, end: u64) -> ByteRange {
-        ByteRange { start, end }
+        ByteRange::new(start, end)
     }
 
     fn path(raw: &str) -> RelPath {
@@ -1182,59 +858,6 @@ mod tests {
             index += 1;
         }
         out
-    }
-
-    #[test]
-    fn s_range_table() {
-        #[rustfmt::skip]
-        let cases: &[(Option<&str>, u64, Option<RangeRequest>)] = &[
-            (None, 100, Some(RangeRequest::Whole(range(0, 99)))),
-            (Some(""), 100, Some(RangeRequest::Whole(range(0, 99)))),
-            (Some(" "), 100, None),
-            (Some("bytes=0-0"), 100, Some(RangeRequest::Partial(range(0, 0)))),
-            (Some("bytes=0-"), 100, Some(RangeRequest::Partial(range(0, 99)))),
-            (Some("bytes=-5"), 100, Some(RangeRequest::Partial(range(95, 99)))),
-            (Some("bytes=95-200"), 100, Some(RangeRequest::Partial(range(95, 99)))),
-            (Some("bytes=100-"), 100, None),
-            (Some("bytes=-0"), 100, None),
-            (Some("bytes=-"), 100, None),
-            (Some("bytes=-101"), 100, Some(RangeRequest::Partial(range(0, 99)))),
-            (Some("bytes=10-1"), 100, None),
-            (Some("bytes=0-1,2-3"), 100, None),
-            (Some("invalid"), 100, None),
-            (Some("Bytes=0-1"), 100, None),
-            (Some("bytes=0 -1"), 100, None),
-            (Some("bytes=0-1 "), 100, None),
-            (Some("bytes=0-1\n"), 100, None),
-            (Some("bytes=00-01"), 100, Some(RangeRequest::Partial(range(0, 1)))),
-            (Some("bytes=000-000"), 100, Some(RangeRequest::Partial(range(0, 0)))),
-            (Some("bytes=99-99"), 100, Some(RangeRequest::Partial(range(99, 99)))),
-            (Some("bytes=99-"), 100, Some(RangeRequest::Partial(range(99, 99)))),
-            (Some("bytes=0-18446744073709551615"), 100, Some(RangeRequest::Partial(range(0, 99)))),
-            (Some("bytes=0-9007199254740992"), 100, Some(RangeRequest::Partial(range(0, 99)))),
-            (Some("bytes=9007199254740992-"), 100, None),
-            (Some("bytes=0-"), 9007199254740992, Some(RangeRequest::Partial(range(0, 9007199254740991)))),
-            (Some("bytes=0-"), 18014398509481984, None),
-            (Some("bytes=9007199254740992-"), 18014398509481984, None),
-            (Some("bytes=9007199254740991-9007199254740991"), 18014398509481984, Some(RangeRequest::Partial(range(9007199254740991, 9007199254740991)))),
-            (Some("bytes=0-9007199254740991"), 18014398509481984, Some(RangeRequest::Partial(range(0, 9007199254740991)))),
-            (Some("bytes=0-9007199254740992"), 18014398509481984, None),
-            (Some("bytes=-1"), 18014398509481984, None),
-            (Some("bytes=-999999999999999999999999"), 100, Some(RangeRequest::Partial(range(0, 99)))),
-            (Some("bytes=999999999999999999999999-"), 100, None),
-            (Some("bytes=0-0"), 1, Some(RangeRequest::Partial(range(0, 0)))),
-            (Some("bytes=-2"), 1, Some(RangeRequest::Partial(range(0, 0)))),
-            (Some("bytes=1-"), 1, None),
-            (Some("bytes=+0-1"), 100, None),
-        ];
-        for (index, (header, len, expected)) in cases.iter().enumerate() {
-            assert_eq!(
-                RangeRequest::parse(*header, byte_len(*len)).ok(),
-                *expected,
-                "row {}",
-                index + 1
-            );
-        }
     }
 
     #[test]
@@ -1341,41 +964,6 @@ mod tests {
             prop_assert_eq!(available > 0, first_available);
             let all = PieceMap::new(geometry, vec![true; covered]).unwrap();
             prop_assert_eq!(all.readable_from(start, end), end - start + 1);
-        }
-    }
-
-    #[test]
-    fn s_rel_path_table() {
-        #[rustfmt::skip]
-        let cases: &[(&str, Result<&str, RelPathError>)] = &[
-            ("movie.mp4", Ok("movie.mp4")),
-            ("dir/movie.mp4", Ok("dir/movie.mp4")),
-            ("a/b/c", Ok("a/b/c")),
-            ("", Err(RelPathError::Empty)),
-            ("/abs.mp4", Ok("abs.mp4")),
-            ("..", Err(RelPathError::Unsafe)),
-            ("a/../b", Err(RelPathError::Unsafe)),
-            ("a/..", Err(RelPathError::Unsafe)),
-            ("../a", Err(RelPathError::Unsafe)),
-            ("a\0b.mp4", Err(RelPathError::Unsafe)),
-            (concat!("a/", "/b"), Ok(concat!("a/", "b"))),
-            ("./a", Ok("a")),
-            ("a/", Ok("a")),
-            ("a\\b.mp4", Ok("a\\b.mp4")),
-            ("...", Ok("...")),
-            ("a..b/c", Ok("a..b/c")),
-        ];
-        for (index, (input, expected)) in cases.iter().enumerate() {
-            let actual = RelPath::parse(input);
-            match expected {
-                Ok(expected) => assert_eq!(
-                    actual.unwrap().as_path(),
-                    Path::new(expected),
-                    "row {}",
-                    index + 1
-                ),
-                Err(expected) => assert_eq!(actual.unwrap_err(), *expected, "row {}", index + 1),
-            }
         }
     }
 

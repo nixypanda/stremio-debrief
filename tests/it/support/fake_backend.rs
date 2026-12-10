@@ -13,9 +13,11 @@ use stremio_debrief::backend::{
     DownloadBackend, Locator, Metadata, TorrentPhase, TorrentSource,
 };
 use stremio_debrief::core::torrent::{
-    Availability, ChosenFile, FileChoice, FileIdx, FileKey, InfoHash, PieceMap, RangeRequest,
-    RelPath, TorrentLayout, TorrentRef,
+    Availability, ChosenFile, FileChoice, FileIdx, FileKey, InfoHash, PieceMap, TorrentLayout,
+    TorrentRef,
 };
+use stremio_debrief::stdx::measure::RangeRequest;
+use stremio_debrief::stdx::path::RelPath;
 use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
 
 use super::Gate;

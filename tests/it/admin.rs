@@ -1,7 +1,8 @@
 use serde_json::{Value, json};
-use stremio_debrief::core::cache::{ByteSize, CachedFile, FileFailure, FileProgress, Intent};
+use stremio_debrief::core::cache::{CachedFile, FileFailure, FileProgress, Intent};
 use stremio_debrief::core::torrent::{FileIdx, InfoHash};
 use stremio_debrief::service::DownloadStatus;
+use stremio_debrief::stdx::measure::ByteSize;
 use stremio_debrief::store::Store;
 
 use super::support::fixtures::{cached_file, entry, entry_paused, movie_ref, origin_in};

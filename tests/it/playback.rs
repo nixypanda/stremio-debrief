@@ -5,8 +5,9 @@ use axum::http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, RAN
 use sha2::{Digest, Sha256};
 use stremio_debrief::backend::BackendError;
 use stremio_debrief::core::cache::{FileProgress, Intent};
-use stremio_debrief::core::torrent::{FileChoice, FileIdx, RelPath};
+use stremio_debrief::core::torrent::{FileChoice, FileIdx};
 use stremio_debrief::service::{DownloadStatus, PlayBody};
+use stremio_debrief::stdx::path::RelPath;
 
 use super::support::fake_backend::FakeMethod;
 use super::support::fixtures::{body_exact, cached_file, entry, entry_paused};

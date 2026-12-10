@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::http::header::RANGE;
 use stremio_debrief::core::cache::{FileProgress, Intent};
-use stremio_debrief::core::torrent::{FileChoice, FileIdx, InfoHash, RelPath};
+use stremio_debrief::core::torrent::{FileChoice, FileIdx, InfoHash};
 use stremio_debrief::service::DownloadStatus;
+use stremio_debrief::stdx::path::RelPath;
 
 use super::support::fixtures::{
     cached_file_at, complete_entry as complete, cursor, entry, entry_paused, episode_id,

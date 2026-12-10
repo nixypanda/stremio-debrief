@@ -4,5 +4,6 @@ pub mod config;
 pub mod core;
 pub mod http;
 pub mod service;
+pub mod stdx;
 pub mod store;
 pub mod ui;

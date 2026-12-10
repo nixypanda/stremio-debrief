@@ -19,10 +19,10 @@ use crate::backend::DownloadBackend;
 use crate::config::Token;
 use crate::core::stremio::{
     ContentId, ContentRef, LinkError, Offer, PlayDescriptor, PlayKey, StremioType,
-    encode_uri_component,
 };
 use crate::core::torrent::InfoHash;
 use crate::service::{Debrief, PlayResponse, ServiceError};
+use crate::stdx::encoding::encode_uri_component;
 use crate::ui;
 
 #[derive(Clone, Debug)]

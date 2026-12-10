@@ -3,12 +3,13 @@ use std::num::NonZeroU8;
 
 use crate::backend::BackendFileStatus;
 use crate::core::PREFETCH_RETRY;
-use crate::core::Timestamp;
 use crate::core::cache::{Action, CachedFile, FileProgress, Intent, RunState, TorrentEntry};
 use crate::core::stremio::{
     ContentId, ContentRef, Episode, ManifestUrl, PlayDescriptor, SourceId, StremioType,
 };
-use crate::core::torrent::{ByteLen, FileChoice, FileKey, InfoHash, RangeRequest, TorrentLayout};
+use crate::core::torrent::{FileChoice, FileKey, InfoHash, TorrentLayout};
+use crate::stdx::measure::{ByteLen, RangeRequest};
+use crate::stdx::time::Timestamp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ahead(NonZeroU8);
@@ -566,9 +567,11 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::core::cache::{ByteSize, FileFailure, Origin, PeerHints};
+    use crate::core::cache::{FileFailure, Origin, PeerHints};
     use crate::core::stremio::{ContentRef, ImdbId};
-    use crate::core::torrent::{FileIdx, MediaType, RelPath, TorrentRef};
+    use crate::core::torrent::{FileIdx, MediaType, TorrentRef};
+    use crate::stdx::measure::ByteSize;
+    use crate::stdx::path::RelPath;
 
     const NOW_MS: i64 = 1_000_000;
     const RETRY_MS: i64 = NOW_MS + 60_000;

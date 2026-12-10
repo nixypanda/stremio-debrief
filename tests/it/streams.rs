@@ -8,7 +8,8 @@ use stremio_debrief::core::cache::{FileProgress, Intent, PeerHints};
 use stremio_debrief::core::stremio::{
     CACHE_NAME, CACHED_LABEL, CACHED_MARK, DOWNLOAD_MARK, PlayDescriptor,
 };
-use stremio_debrief::core::torrent::{FileChoice, FileIdx, InfoHash, RelPath, Tracker};
+use stremio_debrief::core::torrent::{FileChoice, FileIdx, InfoHash, Tracker};
+use stremio_debrief::stdx::path::RelPath;
 
 use super::support::Reply;
 use super::support::fixtures::{Capture, cached_file, entry_with_peers, movie_ref, origin_in};

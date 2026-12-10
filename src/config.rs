@@ -8,12 +8,13 @@ use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use url::Url;
 
-use crate::core::cache::{ByteSize, CacheLimits, CacheLimitsError};
+use crate::core::cache::{CacheLimits, CacheLimitsError};
 use crate::core::prefetch::{Ahead, PrefetchConfig};
 use crate::core::stremio::{
     AddonFlavor, AddonManifest, ManifestUrl, PlayKey, ResourceScope, StreamAddonUrl, StremioType,
 };
 use crate::core::torrent::Tracker;
+use crate::stdx::measure::ByteSize;
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]

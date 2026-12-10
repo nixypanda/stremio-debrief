@@ -199,17 +199,12 @@ impl<B: DownloadBackend> Inner<B> {
             let mut state = self.lock();
             let mut orphans = Vec::new();
             for hash in statuses.iter().map(|status| status.hash) {
-                match cache::orphan_decision(
-                    state.tracked(hash),
-                    state.access(hash),
-                    at,
-                    idle_release,
-                ) {
-                    cache::OrphanDecision::Reclaim => orphans.push(hash),
-                    cache::OrphanDecision::Observe => {
+                match orphan_decision(state.tracked(hash), state.access(hash), at, idle_release) {
+                    OrphanDecision::Reclaim => orphans.push(hash),
+                    OrphanDecision::Observe => {
                         state.slot_mut(hash).live_access = Some(at);
                     }
-                    cache::OrphanDecision::Tracked | cache::OrphanDecision::Wait => {}
+                    OrphanDecision::Tracked | OrphanDecision::Wait => {}
                 }
             }
             orphans
@@ -220,12 +215,12 @@ impl<B: DownloadBackend> Inner<B> {
             };
             let still_orphan = {
                 let state = self.lock();
-                cache::orphan_decision(
+                orphan_decision(
                     state.entry(hash).is_some(),
                     state.access(hash),
                     at,
                     idle_release,
-                ) == cache::OrphanDecision::Reclaim
+                ) == OrphanDecision::Reclaim
             };
             if !still_orphan {
                 drop(gate);
