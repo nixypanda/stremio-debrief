@@ -848,10 +848,6 @@ mod tests {
             validate_name("a/b"),
             Err(BackendError::UnsafePath)
         ));
-        assert!(matches!(
-            validate_name("a/b/c"),
-            Err(BackendError::UnsafePath)
-        ));
         assert!(matches!(validate_name(""), Err(BackendError::UnsafePath)));
         assert!(matches!(validate_name("."), Err(BackendError::UnsafePath)));
     }

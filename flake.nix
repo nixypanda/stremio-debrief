@@ -23,7 +23,6 @@
             cargo
             clippy
             nixfmt
-            nodejs_24
             pkg-config
             qbittorrent-nox
             rust-analyzer
@@ -35,15 +34,6 @@
             sqlite
           ];
           AWS_LC_SYS_SYSTEM_DIR = "${aws-lc-system pkgs}";
-          shellHook = ''
-            if [ -z "''${STREMIO_LOCAL_DEBRID_SRC:-}" ]; then
-              dir="$PWD"
-              while [ "$dir" != "/" ] && [ ! -e "$dir/flake.nix" ]; do
-                dir="$(dirname "$dir")"
-              done
-              export STREMIO_LOCAL_DEBRID_SRC="$dir/../stremio-local-debrid"
-            fi
-          '';
         };
       });
 

@@ -13,14 +13,14 @@ Read before changing code:
 ## Commands
 
 ```sh
-nix develop                         # toolchain, sqlite, qbittorrent-nox, nodejs_24
+nix develop                         # toolchain, sqlite, qbittorrent-nox
 scripts/check.sh                    # fmt --check, clippy -D warnings, check-core, comment quota, cargo test
-cargo test --test it -- --ignored   # L3 (real qBittorrent, librqbit) and L4 (differential vs Node); needs nix develop
+cargo test --test it -- --ignored   # L3 (real qBittorrent, librqbit); needs nix develop
 nix build                           # package
 nix flake check
 ```
 
-`scripts/check.sh` must pass before work counts as done. L3/L4 tests are slow
+`scripts/check.sh` must pass before work counts as done. L3 tests are slow
 and `#[ignore]`d; run them when you touch `src/backend/`, `service/` or the HTTP
 contract.
 
@@ -48,8 +48,8 @@ contract.
 8. **Test data and network.** Tests use self-generated data served from
    127.0.0.1. No public trackers, DHT, Torrentio or real addons, ever. A manual
    smoke test may use only Creative Commons media, with the owner's consent.
-9. **Hands off.** Don't modify `../stremio-local-debrid` (the differential-test
-   oracle, read-only), `~/.dotfiles` or any host. Don't deploy, push or open PRs
+9. **Hands off.** Don't modify `../stremio-local-debrid` (read-only),
+   `~/.dotfiles` or any host. Don't deploy, push or open PRs
    unless asked. Network use is limited to crates.io, Nix caches and docs sites.
 10. **Never log** the token or a backend URL.
 

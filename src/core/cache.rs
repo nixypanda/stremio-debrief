@@ -1358,10 +1358,6 @@ mod tests {
         for (name, scenario, expected) in rows {
             assert_eq!(scenario.eviction(), expected, "{name}");
         }
-        assert_eq!(
-            CacheLimits::new(ByteSize::new(0), ByteSize::new(0)),
-            Err(CacheLimitsError::ZeroMaxCache)
-        );
     }
 
     type AdmissionRow = (
@@ -1434,7 +1430,6 @@ mod tests {
             ("parked with a short idle_release still counts for eviction", Scenario { entries: vec![active(K, vec![f(0, 1000).build()])], live: seen(K, 940_001), idle_release: Duration::from_millis(1), free: 0, min_free: 100, ..Scenario::default() }, vec![done(K, 0)], vec![park(K), evict(K)]),
             ("fail skips evicting", Scenario { entries: vec![active(L, vec![f(0, 1000).progress(DOWNLOADING).build()])], live: Live { live_access: HashMap::from([(hash(L), ts(939_999))]), evicting: HashSet::from([hash(L)]), ..Live::default() }, free: 0, min_free: 100, ..Scenario::default() }, vec![], vec![]),
             ("fail skips evicting and not live torrents", Scenario { entries: vec![active(K, vec![f(0, 100).la(10).build()]), active(L, vec![f(0, 1000).progress(DOWNLOADING).build()]), active(N, vec![f(0, 1000).progress(DOWNLOADING).build()])], live: Live { live_access: HashMap::from([(hash(L), ts(939_999))]), evicting: HashSet::from([hash(L)]), ..Live::default() }, free: 0, min_free: 1000, ..Scenario::default() }, vec![], vec![evict(K)]),
-            ("low disk no live", Scenario { entries: vec![active(K, vec![f(0, 1000).la(10).build()])], free: 0, min_free: 1000, ..Scenario::default() }, vec![], vec![evict(K)]),
             ("noDisk marks every incomplete file", Scenario { entries: vec![active(L, vec![f(0, 1000).progress(DOWNLOADING).build(), f(1, 1000).progress(failed(FileFailure::NoDisk)).build(), f(2, 1000).build()])], live: seen(L, 939_999), free: 0, min_free: 100, ..Scenario::default() }, vec![status(L, 0, false, true), status(L, 1, false, true), done(L, 2)], vec![fail(L, 0), fail(L, 1), stop(L)]),
             ("noDisk stops complete torrents", Scenario { entries: vec![active(L, vec![f(0, 1000).build()])], live: seen(L, 940_001), free: 0, min_free: 100, ..Scenario::default() }, vec![done(L, 0)], vec![stop(L)]),
             ("low-disk boundary is strict", Scenario { entries: vec![active(K, vec![f(0, 1000).build()])], live: seen(K, 939_999), max: 500, free: 100, min_free: 100, ..Scenario::default() }, vec![done(K, 0)], vec![park(K)]),

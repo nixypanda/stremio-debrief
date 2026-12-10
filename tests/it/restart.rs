@@ -1,59 +1,12 @@
 use serde_json::Value;
-use stremio_debrief::core::Timestamp;
-use stremio_debrief::core::cache::{
-    ByteSize, CachedFile, FileProgress, Intent, Origin, PeerHints, TorrentEntry,
-};
-use stremio_debrief::core::prefetch::PlaybackCursor;
-use stremio_debrief::core::stremio::{
-    ContentId, ContentRef, Episode, ImdbId, SourceId, StremioType,
-};
-use stremio_debrief::core::torrent::{ByteLen, FileIdx, InfoHash, MediaType, RelPath};
+use stremio_debrief::core::cache::{FileProgress, Intent};
+use stremio_debrief::core::torrent::InfoHash;
 use stremio_debrief::service::DownloadStatus;
 use stremio_debrief::store::Store;
 
-use super::support::server::{
-    TestConfig, TestSeed, TestServer, descriptor_for_file, eventually, seed_of,
-};
+use super::support::fixtures::{cached_file, content_ref, cursor_for, entry, episode, origin_in};
+use super::support::server::{TestConfig, TestSeed, TestServer, descriptor_for_file, eventually};
 use super::support::torrent_builder::{TorrentBuilder, content};
-
-fn cached(
-    idx: u32,
-    path: &str,
-    len: u64,
-    progress: FileProgress,
-    intent: Intent,
-    content: ContentRef,
-) -> CachedFile {
-    CachedFile {
-        idx: FileIdx::new(idx),
-        path: RelPath::parse(path).unwrap(),
-        len: ByteLen::new(len).unwrap(),
-        media: MediaType::from_path(std::path::Path::new(path)),
-        origin: Origin {
-            content,
-            source: SourceId::new("mock"),
-        },
-        intent,
-        last_access: Timestamp::from_millis(1),
-        added_at: Timestamp::from_millis(1),
-        progress,
-        paused_downloaded: ByteSize::new(0),
-    }
-}
-
-fn entry(hash: InfoHash, files: Vec<CachedFile>) -> TorrentEntry {
-    TorrentEntry::restore(
-        hash,
-        PeerHints {
-            trackers: Vec::new(),
-            web_seeds: Vec::new(),
-            private: false,
-        },
-        stremio_debrief::core::cache::RunState::Active,
-        files,
-    )
-    .unwrap()
-}
 
 #[tokio::test]
 async fn p15_restart_resumes_and_paused_stays() {
@@ -66,15 +19,11 @@ async fn p15_restart_resumes_and_paused_stays() {
         .build();
     let config = TestConfig::default();
     let server = TestServer::start(config.clone()).await;
-    let hash = server.fake().seed(seed_of(&built));
-    server.place_torrent(&built).await;
+    let hash = server.seed_and_place(&built).await;
 
     let playing = server
-        .client()
-        .get(server.play_url(&descriptor_for_file(hash, 0, "video.mp4"), None))
-        .send()
-        .await
-        .unwrap();
+        .play_range(&descriptor_for_file(hash, 0, "video.mp4"), None)
+        .await;
     assert_eq!(playing.status(), reqwest::StatusCode::OK);
     server.fake().arrive_pieces(hash, 1);
     drop(playing);
@@ -119,11 +68,8 @@ async fn p15_restart_resumes_and_paused_stays() {
     assert_eq!(server.fake().ensure_calls(hash), ensures);
     assert_eq!(server.fake().select_calls(hash).len(), selects);
     let refused = server
-        .client()
-        .get(server.play_url(&descriptor_for_file(hash, 1, "extra.mp4"), None))
-        .send()
-        .await
-        .unwrap();
+        .play_range(&descriptor_for_file(hash, 1, "extra.mp4"), None)
+        .await;
     assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
     server.shutdown().await;
 }
@@ -156,11 +102,8 @@ async fn p16_metadata_timeout_and_startup_retry() {
     tokio::fs::write(&partial, b"partial").await.unwrap();
 
     let response = server
-        .client()
-        .get(server.play_url(&descriptor_for_file(hash, 0, "never.mp4"), None))
-        .send()
-        .await
-        .unwrap();
+        .play_range(&descriptor_for_file(hash, 0, "never.mp4"), None)
+        .await;
     assert_eq!(response.status(), reqwest::StatusCode::GATEWAY_TIMEOUT);
     assert_eq!(
         response.json::<Value>().await.unwrap()["error"],
@@ -184,16 +127,13 @@ async fn p16_metadata_timeout_and_startup_retry() {
     let seed = TestSeed {
         entries: vec![entry(
             retried.hash,
-            vec![cached(
+            vec![cached_file(
                 0,
                 "retry.mp4",
                 4000,
-                FileProgress::Downloading,
+                origin_in(content_ref("movie", "tt6000"), "mock"),
                 Intent::Playback,
-                ContentRef {
-                    kind: StremioType::parse("movie").unwrap(),
-                    id: "tt6000".parse::<ContentId>().unwrap(),
-                },
+                FileProgress::Downloading,
             )],
         )],
         cursor: None,
@@ -221,21 +161,12 @@ async fn p16_metadata_timeout_and_startup_retry() {
 
 #[tokio::test]
 async fn p23_obsolete_and_disabled_prefetch() {
-    let cursor = PlaybackCursor {
-        kind: StremioType::parse("series").unwrap(),
-        episode: Episode {
-            series: ImdbId::parse("tt1234567").unwrap(),
-            season: 1,
-            number: 1,
-        },
-        hash: "aa".repeat(20).parse().unwrap(),
-        source: SourceId::new("mock"),
-        metadata_source: None,
-    };
-    let content_ref = ContentRef {
-        kind: StremioType::parse("series").unwrap(),
-        id: "tt1234567:1:3".parse::<ContentId>().unwrap(),
-    };
+    let cursor = cursor_for(
+        episode("tt1234567", 1, 1),
+        "aa".repeat(20).parse().unwrap(),
+        "mock",
+    );
+    let content = content_ref("series", "tt1234567:1:3");
     let complete_hash: InfoHash = "33".repeat(20).parse().unwrap();
     let incomplete_hash: InfoHash = "44".repeat(20).parse().unwrap();
     let parent = cursor.episode.clone();
@@ -248,26 +179,26 @@ async fn p23_obsolete_and_disabled_prefetch() {
         entries: vec![
             entry(
                 complete_hash,
-                vec![cached(
+                vec![cached_file(
                     0,
                     "e3/video.mp4",
                     1000,
-                    FileProgress::Complete,
+                    origin_in(content.clone(), "mock"),
                     Intent::Prefetch {
                         parent: parent.clone(),
                     },
-                    content_ref.clone(),
+                    FileProgress::Complete,
                 )],
             ),
             entry(
                 incomplete_hash,
-                vec![cached(
+                vec![cached_file(
                     0,
                     "e4/video.mp4",
                     1000,
-                    FileProgress::Downloading,
+                    origin_in(content, "mock"),
                     Intent::Prefetch { parent },
-                    content_ref,
+                    FileProgress::Downloading,
                 )],
             ),
         ],

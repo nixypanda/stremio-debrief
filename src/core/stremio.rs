@@ -1586,6 +1586,7 @@ mod tests {
             ("LE23", signed_value(json!({ "infoHash": HB })), Want::Err(LinkError::BadTorrent)),
             ("LE24", signed_json(json!({ "infoHash": h, "type": "series" })), Want::Err(LinkError::BadTorrent)),
             ("LE25", signed_value(json!({ "infoHash": h, "sources": ["tracker:http://t/1", "tracker:http://t/1"] })), Want::Ok { choice: FileChoice::LargestVideo, trackers: &["http://t/1"] }),
+            ("LE27", { let signature = golden("link=").split_once('.').unwrap().1; format!("!!!!.{signature}") }, Want::Err(LinkError::BadSignature)),
         ];        for (name, link, want) in cases {
             match (PlayDescriptor::decode(&link, &key()), want) {
                 (Err(actual), Want::Err(expected)) => assert_eq!(actual, expected, "{name}"),

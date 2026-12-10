@@ -1,64 +1,19 @@
-use std::path::Path;
 use std::time::Duration;
 
 use axum::http::Method;
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use sha2::{Digest, Sha256};
 use stremio_debrief::backend::BackendError;
-use stremio_debrief::core::Timestamp;
-use stremio_debrief::core::cache::{
-    ByteSize, CachedFile, FileProgress, Intent, Origin, PeerHints, RunState, TorrentEntry,
-};
-
-use stremio_debrief::core::torrent::{ByteLen, FileChoice, FileIdx, InfoHash, MediaType, RelPath};
+use stremio_debrief::core::cache::{FileProgress, Intent};
+use stremio_debrief::core::torrent::{FileChoice, FileIdx, RelPath};
 use stremio_debrief::service::{DownloadStatus, PlayBody};
 
 use super::support::fake_backend::FakeMethod;
+use super::support::fixtures::{body_exact, cached_file, entry, entry_paused};
 use super::support::server::{
     TestConfig, TestSeed, TestServer, descriptor, eventually, origin, seed_built,
 };
 use super::support::torrent_builder::{TorrentBuilder, content};
-
-fn seeded_entry(
-    hash: InfoHash,
-    idx: u32,
-    path: &str,
-    len: u64,
-    origin: Origin,
-    progress: FileProgress,
-    run: RunState,
-) -> TorrentEntry {
-    let file = CachedFile {
-        idx: FileIdx::new(idx),
-        path: RelPath::parse(path).unwrap(),
-        len: ByteLen::new(len).unwrap(),
-        media: MediaType::from_path(Path::new(path)),
-        origin,
-        intent: Intent::Playback,
-        last_access: Timestamp::from_millis(1),
-        added_at: Timestamp::from_millis(1),
-        progress,
-        paused_downloaded: ByteSize::new(0),
-    };
-    let entry = TorrentEntry::new(
-        hash,
-        PeerHints {
-            trackers: Vec::new(),
-            web_seeds: Vec::new(),
-            private: false,
-        },
-        file,
-    );
-    match run {
-        RunState::Paused => entry.pause(),
-        RunState::Active => entry,
-    }
-}
-
-async fn body_exact(response: reqwest::Response, expected: &[u8]) {
-    let bytes = response.bytes().await.unwrap();
-    assert_eq!(bytes.as_ref(), expected);
-}
 
 #[tokio::test]
 async fn p07_cold_play_head_ranges_and_selection() {
@@ -70,17 +25,15 @@ async fn p07_cold_play_head_ranges_and_selection() {
         .file("pack/video.mp4", video.clone())
         .file("pack/note.txt", note.clone())
         .build();
-    let hash = seed_built(&server, &built);
-    server.place_torrent(&built).await;
+    let hash = server.seed_and_place(&built).await;
     let descriptor = descriptor(
         hash,
         FileChoice::Exact(FileIdx::new(0)),
         "movie",
         "tt0100001",
     );
-    let url = server.play_url(&descriptor, None);
 
-    let head = server.client().head(url.as_str()).send().await.unwrap();
+    let head = server.play_head(&descriptor).await;
     assert_eq!(head.status(), reqwest::StatusCode::OK);
     assert_eq!(
         head.headers()[CONTENT_LENGTH].to_str().unwrap(),
@@ -89,12 +42,8 @@ async fn p07_cold_play_head_ranges_and_selection() {
     assert!(server.downloads().await.is_empty(), "HEAD creates no entry");
 
     let invalid = server
-        .client()
-        .get(url.as_str())
-        .header(RANGE, format!("bytes={}-", video.len()))
-        .send()
-        .await
-        .unwrap();
+        .play_range(&descriptor, Some(&format!("bytes={}-", video.len())))
+        .await;
     assert_eq!(invalid.status(), reqwest::StatusCode::RANGE_NOT_SATISFIABLE);
     assert_eq!(
         invalid.headers()[CONTENT_RANGE].to_str().unwrap(),
@@ -105,13 +54,7 @@ async fn p07_cold_play_head_ranges_and_selection() {
         "an invalid range creates no entry"
     );
 
-    let mut probe = server
-        .client()
-        .get(url.as_str())
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .await
-        .unwrap();
+    let mut probe = server.play_range(&descriptor, Some("bytes=0-0")).await;
     assert_eq!(probe.status(), reqwest::StatusCode::PARTIAL_CONTENT);
     server.fake().arrive_pieces(hash, 1);
     let first = probe.chunk().await.unwrap().unwrap();
@@ -147,8 +90,7 @@ async fn p08_stream_while_downloading_and_rename() {
         .piece_len(16 * 1024)
         .file("movie/video.mp4", data.clone())
         .build();
-    let hash = seed_built(&server, &built);
-    server.place_torrent(&built).await;
+    let hash = server.seed_and_place(&built).await;
     server.fake().incomplete_ext(hash, true);
     let descriptor = descriptor(
         hash,
@@ -156,9 +98,8 @@ async fn p08_stream_while_downloading_and_rename() {
         "movie",
         "tt0100002",
     );
-    let url = server.play_url(&descriptor, None);
 
-    let mut response = server.client().get(url.as_str()).send().await.unwrap();
+    let mut response = server.play_range(&descriptor, None).await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
 
     let mut received = Vec::new();
@@ -194,17 +135,15 @@ async fn p09_disconnect_continues_download() {
         .piece_len(16 * 1024)
         .file("movie/video.mp4", data.clone())
         .build();
-    let hash = seed_built(&server, &built);
-    server.place_torrent(&built).await;
+    let hash = server.seed_and_place(&built).await;
     let descriptor = descriptor(
         hash,
         FileChoice::Exact(FileIdx::new(0)),
         "movie",
         "tt0100003",
     );
-    let url = server.play_url(&descriptor, None);
 
-    let mut response = server.client().get(url.as_str()).send().await.unwrap();
+    let mut response = server.play_range(&descriptor, None).await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     server.fake().arrive_pieces(hash, 1);
     let first = response.chunk().await.unwrap().unwrap();
@@ -262,13 +201,7 @@ async fn p09_aborted_play_shares_the_ensure() {
     let _ = aborted.await;
 
     server.fake().release_metadata(hash);
-    let second = server
-        .client()
-        .get(url.as_str())
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .await
-        .unwrap();
+    let second = server.play_range(&descriptor, Some("bytes=0-0")).await;
     assert_eq!(second.status(), reqwest::StatusCode::PARTIAL_CONTENT);
     server.fake().arrive_pieces(hash, 1);
     let byte = second.bytes().await.unwrap();
@@ -385,14 +318,16 @@ async fn p10_cached_play_with_backend_down() {
     let built = TorrentBuilder::new("cached").single(data.clone()).build();
     let hash = built.hash;
     let path = built.files[0].0.clone();
-    let entry = seeded_entry(
+    let entry = entry_paused(
         hash,
-        0,
-        &path,
-        data.len() as u64,
-        origin("movie", "tt0100010"),
-        FileProgress::Complete,
-        RunState::Paused,
+        vec![cached_file(
+            0,
+            &path,
+            data.len() as u64,
+            origin("movie", "tt0100010"),
+            Intent::Playback,
+            FileProgress::Complete,
+        )],
     );
     let config = TestConfig {
         idle_release_ms: 60_000,
@@ -416,22 +351,14 @@ async fn p10_cached_play_with_backend_down() {
         "movie",
         "tt0100010",
     );
-    let url = server.play_url(&descriptor, None);
-
-    let head = server.client().head(url.as_str()).send().await.unwrap();
+    let head = server.play_head(&descriptor).await;
     assert_eq!(head.status(), reqwest::StatusCode::OK);
     assert_eq!(
         head.headers()[CONTENT_LENGTH].to_str().unwrap(),
         data.len().to_string()
     );
 
-    let ranged = server
-        .client()
-        .get(url.as_str())
-        .header(RANGE, "bytes=100-199")
-        .send()
-        .await
-        .unwrap();
+    let ranged = server.play_range(&descriptor, Some("bytes=100-199")).await;
     assert_eq!(ranged.status(), reqwest::StatusCode::PARTIAL_CONTENT);
     assert_eq!(
         ranged.headers()[CONTENT_RANGE].to_str().unwrap(),
@@ -439,17 +366,11 @@ async fn p10_cached_play_with_backend_down() {
     );
     body_exact(ranged, &data[100..200]).await;
 
-    let suffix = server
-        .client()
-        .get(url.as_str())
-        .header(RANGE, "bytes=-32")
-        .send()
-        .await
-        .unwrap();
+    let suffix = server.play_range(&descriptor, Some("bytes=-32")).await;
     assert_eq!(suffix.status(), reqwest::StatusCode::PARTIAL_CONTENT);
     body_exact(suffix, &data[data.len() - 32..]).await;
 
-    let full = server.client().get(url.as_str()).send().await.unwrap();
+    let full = server.play_range(&descriptor, None).await;
     assert_eq!(full.status(), reqwest::StatusCode::OK);
     body_exact(full, &data).await;
 
@@ -497,14 +418,16 @@ async fn p11_invalid_cache_file_falls_back() {
             true => "link.mp4".to_string(),
             false => built.files[0].0.clone(),
         };
-        entries.push(seeded_entry(
+        entries.push(entry(
             built.hash,
-            0,
-            &path,
-            data.len() as u64,
-            origin("movie", "tt0100011"),
-            progress.clone(),
-            RunState::Active,
+            vec![cached_file(
+                0,
+                &path,
+                data.len() as u64,
+                origin("movie", "tt0100011"),
+                Intent::Playback,
+                progress.clone(),
+            )],
         ));
         files.push((built.hash, RelPath::parse(&path).unwrap(), data.clone()));
     }
@@ -553,13 +476,7 @@ async fn p11_invalid_cache_file_falls_back() {
             "movie",
             "tt0100011",
         );
-        let response = server
-            .client()
-            .get(server.play_url(&descriptor, None))
-            .header(RANGE, "bytes=0-0")
-            .send()
-            .await
-            .unwrap();
+        let response = server.play_range(&descriptor, Some("bytes=0-0")).await;
         assert_eq!(
             response.status(),
             reqwest::StatusCode::PARTIAL_CONTENT,
@@ -595,16 +512,10 @@ async fn p12_largest_video_and_explicit_idx() {
         .file("pack/a.mkv", a.clone())
         .file("pack/b.mp4", b.clone())
         .build();
-    let hash = seed_built(&server, &built);
-    server.place_torrent(&built).await;
+    let hash = server.seed_and_place(&built).await;
 
     let largest = descriptor(hash, FileChoice::LargestVideo, "movie", "tt0100020");
-    let head = server
-        .client()
-        .head(server.play_url(&largest, None))
-        .send()
-        .await
-        .unwrap();
+    let head = server.play_head(&largest).await;
     assert_eq!(head.status(), reqwest::StatusCode::OK);
     assert_eq!(
         head.headers()[CONTENT_LENGTH].to_str().unwrap(),
@@ -623,12 +534,7 @@ async fn p12_largest_video_and_explicit_idx() {
         "movie",
         "tt0100020",
     );
-    let head = server
-        .client()
-        .head(server.play_url(&exact, None))
-        .send()
-        .await
-        .unwrap();
+    let head = server.play_head(&exact).await;
     assert_eq!(head.status(), reqwest::StatusCode::OK);
     assert_eq!(
         head.headers()[CONTENT_LENGTH].to_str().unwrap(),
@@ -652,8 +558,7 @@ async fn s_stream_range_bytes_exact() {
         .piece_len(32 * 1024)
         .file("stream/video.mp4", data.clone())
         .build();
-    let hash = seed_built(&server, &built);
-    server.place_torrent(&built).await;
+    let hash = server.seed_and_place(&built).await;
     server.fake().set_streaming(true);
     let descriptor = descriptor(
         hash,
@@ -664,12 +569,7 @@ async fn s_stream_range_bytes_exact() {
     let url = server.play_url(&descriptor, None);
     let client = server.client();
 
-    let mut response = client
-        .get(url.as_str())
-        .header(RANGE, "bytes=0-65535")
-        .send()
-        .await
-        .unwrap();
+    let mut response = server.play_range(&descriptor, Some("bytes=0-65535")).await;
     assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
     let mut received = Vec::new();
     while received.len() < 65536 {
@@ -748,8 +648,7 @@ async fn s_stream_client_disconnect_releases_reader() {
         .piece_len(16 * 1024)
         .file("stream/video.mp4", data)
         .build();
-    let hash = seed_built(&server, &built);
-    server.place_torrent(&built).await;
+    let hash = server.seed_and_place(&built).await;
     server.fake().set_streaming(true);
     let descriptor = descriptor(
         hash,
@@ -757,9 +656,8 @@ async fn s_stream_client_disconnect_releases_reader() {
         "movie",
         "tt0100031",
     );
-    let url = server.play_url(&descriptor, None);
 
-    let response = server.client().get(url.as_str()).send().await.unwrap();
+    let response = server.play_range(&descriptor, None).await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     eventually(
         "the stream reader",
@@ -807,8 +705,7 @@ async fn s_stream_torrent_removed_mid_read() {
         .piece_len(16 * 1024)
         .file("stream/video.mp4", data)
         .build();
-    let hash = seed_built(&server, &built);
-    server.place_torrent(&built).await;
+    let hash = server.seed_and_place(&built).await;
     server.fake().set_streaming(true);
     let descriptor = descriptor(
         hash,
@@ -856,8 +753,7 @@ async fn s_stream_shutdown_ends_pending_read() {
         .piece_len(16 * 1024)
         .file("stream/video.mp4", data)
         .build();
-    let hash = seed_built(&server, &built);
-    server.place_torrent(&built).await;
+    let hash = server.seed_and_place(&built).await;
     server.fake().set_streaming(true);
     let descriptor = descriptor(
         hash,
@@ -865,9 +761,8 @@ async fn s_stream_shutdown_ends_pending_read() {
         "movie",
         "tt0100033",
     );
-    let url = server.play_url(&descriptor, None);
 
-    let response = server.client().get(url.as_str()).send().await.unwrap();
+    let response = server.play_range(&descriptor, None).await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     eventually(
         "the stream reader",

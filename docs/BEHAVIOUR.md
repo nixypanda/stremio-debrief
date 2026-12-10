@@ -281,17 +281,12 @@ Keys, defaults and examples are in [GUIDE.md](GUIDE.md). Parsing rules:
 | L1 unit | `#[cfg(test)]` in `src/core/*` | yes | every rule above, table-driven; `proptest` for ranges, pieces, eviction safety |
 | L2 integration | `tests/it/*.rs` | yes | real HTTP server, real SQLite (temp), `FakeBackend`, `MockAddon` |
 | L3 adapters | `tests/it/{qbit,native}.rs` | `#[ignore]` | real `qbittorrent-nox` or an in-process librqbit seeder, local web seed or tracker |
-| L4 differential | `tests/it/parity/` | `#[ignore]` | the same scenarios against the original Node app (`STREMIO_LOCAL_DEBRID_SRC`, `node`), normalized and compared |
 
-Run L3/L4 with `cargo test --test it -- --ignored` inside `nix develop`.
-L4 runs Node through `tests/it/fixtures/node-target.mjs` with DHT/LSD off.
-Anything else that differs from Node is a declared difference in the scenario:
-config strictness, proper video content types, debrid-key stripping,
-foreign-torrent refusal (qBittorrent), the manifest id, and base64 play-link strictness.
+Run L3 with `cargo test --test it -- --ignored` inside `nix develop`.
 
 Test support lives in `tests/it/support/`: deterministic `content(seed, len)`,
-`TorrentBuilder` (v1 `.torrent` with `url-list`), `WebSeed` (Range, throttle,
-gate), `MockAddon`, `FakeBackend`, `TestServer` (overridable timings and a fake
+`TorrentBuilder` (v1 `.torrent` with `url-list`), `WebSeed` (Range, gate),
+`MockAddon`, `FakeBackend`, `TestServer` (overridable timings and a fake
 free-space probe), plus the qBittorrent and librqbit harnesses.
 
 ### Test quality bar

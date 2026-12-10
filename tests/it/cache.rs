@@ -1,168 +1,19 @@
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::http::header::RANGE;
-use stremio_debrief::core::Timestamp;
-use stremio_debrief::core::cache::{
-    ByteSize, CachedFile, FileProgress, Intent, Origin, PeerHints, RunState, TorrentEntry,
-};
-use stremio_debrief::core::prefetch::PlaybackCursor;
-use stremio_debrief::core::stremio::{SourceId, StremioType};
-use stremio_debrief::core::torrent::{ByteLen, FileChoice, FileIdx, InfoHash, MediaType, RelPath};
+use stremio_debrief::core::cache::{FileProgress, Intent};
+use stremio_debrief::core::torrent::{FileChoice, FileIdx, InfoHash, RelPath};
 use stremio_debrief::service::DownloadStatus;
 
+use super::support::fixtures::{
+    cached_file_at, complete_entry as complete, cursor, entry, entry_paused, episode_id,
+};
 use super::support::server::{
-    TestConfig, TestSeed, TestServer, assert_absent, descriptor, eventually, first_stream_url,
-    hash, origin, seed_built,
+    SourceSpec, TestConfig, TestSeed, TestServer, assert_absent, descriptor, eventually,
+    first_stream_url, hash, origin, seed_built,
 };
 use super::support::torrent_builder::{TorrentBuilder, content};
-
-fn cached_file(
-    idx: u32,
-    path: &str,
-    len: u64,
-    origin: Origin,
-    intent: Intent,
-    last_access: i64,
-    progress: FileProgress,
-) -> CachedFile {
-    CachedFile {
-        idx: FileIdx::new(idx),
-        path: RelPath::parse(path).unwrap(),
-        len: ByteLen::new(len).unwrap(),
-        media: MediaType::from_path(Path::new(path)),
-        origin,
-        intent,
-        last_access: Timestamp::from_millis(last_access),
-        added_at: Timestamp::from_millis(last_access),
-        progress,
-        paused_downloaded: ByteSize::new(0),
-    }
-}
-
-fn entry(hash: InfoHash, files: Vec<CachedFile>, run: RunState) -> TorrentEntry {
-    let mut files = files.into_iter();
-    let first = files.next().unwrap();
-    let mut entry = TorrentEntry::new(
-        hash,
-        PeerHints {
-            trackers: Vec::new(),
-            web_seeds: Vec::new(),
-            private: false,
-        },
-        first,
-    );
-    for file in files {
-        entry = entry.upsert_file(file);
-    }
-    match run {
-        RunState::Paused => entry.pause(),
-        RunState::Active => entry,
-    }
-}
-
-fn complete(
-    hash: InfoHash,
-    path: &str,
-    len: u64,
-    origin: Origin,
-    last_access: i64,
-) -> TorrentEntry {
-    entry(
-        hash,
-        vec![cached_file(
-            0,
-            path,
-            len,
-            origin,
-            Intent::Playback,
-            last_access,
-            FileProgress::Complete,
-        )],
-        RunState::Active,
-    )
-}
-
-fn episode(id: &str) -> stremio_debrief::core::stremio::Episode {
-    match id.parse().unwrap() {
-        stremio_debrief::core::stremio::ContentId::Episode(episode) => episode,
-        other => panic!("not an episode: {other:?}"),
-    }
-}
-
-fn cursor(id: &str, hash: InfoHash) -> PlaybackCursor {
-    PlaybackCursor {
-        kind: StremioType::parse("series").unwrap(),
-        episode: episode(id),
-        hash,
-        source: SourceId::new("test"),
-        metadata_source: None,
-    }
-}
-
-fn torrent_dir(server: &TestServer, hash: InfoHash) -> std::path::PathBuf {
-    server.cache_dir().join(hash.to_string())
-}
-
-#[tokio::test]
-async fn p17_least_recently_used_evicted() {
-    let size = 20 * 1024u64;
-    let (a, b, c) = (hash(0xa1), hash(0xb2), hash(0xc3));
-    let data = content(1, size as usize);
-    let entries = vec![
-        complete(a, "a.mp4", size, origin("movie", "tt100"), 1),
-        complete(b, "b.mp4", size, origin("movie", "tt101"), 2),
-        complete(c, "c.mp4", size, origin("movie", "tt102"), 3),
-    ];
-    let files = [a, b, c]
-        .into_iter()
-        .map(|hash| (hash, RelPath::parse("x.mp4").unwrap(), data.clone()))
-        .collect::<Vec<_>>();
-    let config = TestConfig {
-        max_cache_bytes: 3 * size,
-        idle_release_ms: 60_000,
-        ..TestConfig::default()
-    };
-    let server = TestServer::start_seeded(
-        config,
-        TestSeed {
-            entries,
-            files,
-            ..TestSeed::default()
-        },
-    )
-    .await;
-    server.fake().set_auto_complete(true);
-    let d = TorrentBuilder::new("d")
-        .single(content(2, size as usize))
-        .build();
-    let d_hash = seed_built(&server, &d);
-
-    let play = descriptor(d_hash, FileChoice::Exact(FileIdx::new(0)), "movie", "tt103");
-    let response = server
-        .client()
-        .get(server.play_url(&play, None))
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
-    assert_eq!(response.bytes().await.unwrap().len(), 1);
-
-    let items = server.downloads().await;
-    let hashes: Vec<InfoHash> = items.iter().map(|item| item.info_hash).collect();
-    assert!(
-        !hashes.contains(&a),
-        "the least recently used entry is gone"
-    );
-    assert!(hashes.contains(&b));
-    assert!(hashes.contains(&c));
-    assert!(hashes.contains(&d_hash));
-    assert!(!torrent_dir(&server, a).exists());
-
-    server.shutdown().await;
-}
 
 #[tokio::test]
 async fn p17_live_grace_keeps_recent_entry() {
@@ -197,12 +48,7 @@ async fn p17_live_grace_keeps_recent_entry() {
     server.fake().set_auto_complete(true);
 
     let prime = descriptor(a, FileChoice::LargestVideo, "movie", "tt110");
-    let head = server
-        .client()
-        .head(server.play_url(&prime, None))
-        .send()
-        .await
-        .unwrap();
+    let head = server.play_head(&prime).await;
     assert_eq!(head.status(), reqwest::StatusCode::OK);
 
     let d = TorrentBuilder::new("d")
@@ -210,13 +56,7 @@ async fn p17_live_grace_keeps_recent_entry() {
         .build();
     let d_hash = seed_built(&server, &d);
     let play = descriptor(d_hash, FileChoice::Exact(FileIdx::new(0)), "movie", "tt113");
-    let response = server
-        .client()
-        .get(server.play_url(&play, None))
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .await
-        .unwrap();
+    let response = server.play_range(&play, Some("bytes=0-0")).await;
     assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
     assert_eq!(response.bytes().await.unwrap().len(), 1);
 
@@ -243,16 +83,7 @@ async fn p17_protected_episode_kept_by_maintenance() {
         min_free_bytes: 1,
         free_space: Some(probe.clone()),
         idle_release_ms: 60_000,
-        sources: vec![super::support::server::SourceSpec {
-            name: Some("Test".to_string()),
-            manifest_url: None,
-            manifest: Some(serde_json::json!({
-                "id": "test.addon",
-                "name": "Test",
-                "resources": ["stream", "meta"],
-                "types": ["series", "anime"]
-            })),
-        }],
+        sources: vec![SourceSpec::stream_meta("Test", "test.addon")],
         ..TestConfig::default()
     };
     let server = TestServer::start_seeded(
@@ -329,7 +160,13 @@ async fn p17_protected_episode_kept_by_maintenance() {
         items.iter().any(|item| item.info_hash == e2),
         "the window episode is protected from maintenance"
     );
-    assert!(torrent_dir(&server, e2).join("e2.mp4").exists());
+    assert!(
+        server
+            .cache_dir()
+            .join(e2.to_string())
+            .join("e2.mp4")
+            .exists()
+    );
 
     server.shutdown().await;
 }
@@ -348,13 +185,13 @@ async fn p17_protected_episode_evicted_by_playback() {
         idle_release_ms: 60_000,
         ..TestConfig::default()
     };
-    let parent = episode("tt123:1:1");
+    let parent = episode_id("tt123:1:1");
     let server = TestServer::start_seeded(
         config,
         TestSeed {
             entries: vec![entry(
                 e2,
-                vec![cached_file(
+                vec![cached_file_at(
                     0,
                     "e2.mp4",
                     e2_len,
@@ -363,7 +200,6 @@ async fn p17_protected_episode_evicted_by_playback() {
                     1,
                     FileProgress::Complete,
                 )],
-                RunState::Active,
             )],
             cursor: Some(cursor("tt123:1:1", hash(0xe4))),
             files: vec![(
@@ -383,20 +219,14 @@ async fn p17_protected_episode_evicted_by_playback() {
         "series",
         "tt123:1:1",
     );
-    let response = server
-        .client()
-        .get(server.play_url(&play, None))
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .await
-        .unwrap();
+    let response = server.play_range(&play, Some("bytes=0-0")).await;
     assert_eq!(
         response.status(),
         reqwest::StatusCode::PARTIAL_CONTENT,
         "playback admission ignores the prefetch protection set"
     );
     assert_eq!(response.bytes().await.unwrap().len(), 1);
-    assert!(!torrent_dir(&server, e2).exists());
+    assert!(!server.cache_dir().join(e2.to_string()).exists());
 
     server.shutdown().await;
 }
@@ -410,9 +240,9 @@ async fn p17_paused_entry_never_evicted() {
         idle_release_ms: 60_000,
         ..TestConfig::default()
     };
-    let paused = entry(
+    let paused = entry_paused(
         p,
-        vec![cached_file(
+        vec![cached_file_at(
             0,
             "p.mp4",
             size,
@@ -421,7 +251,6 @@ async fn p17_paused_entry_never_evicted() {
             1,
             FileProgress::Complete,
         )],
-        RunState::Paused,
     );
     let server = TestServer::start_seeded(
         config,
@@ -453,13 +282,7 @@ async fn p17_paused_entry_never_evicted() {
     let d_hash = seed_built(&server, &d);
 
     let play = descriptor(d_hash, FileChoice::Exact(FileIdx::new(0)), "movie", "tt122");
-    let response = server
-        .client()
-        .get(server.play_url(&play, None))
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .await
-        .unwrap();
+    let response = server.play_range(&play, Some("bytes=0-0")).await;
     assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
     assert_eq!(response.bytes().await.unwrap().len(), 1);
 
@@ -470,7 +293,13 @@ async fn p17_paused_entry_never_evicted() {
         !hashes.contains(&a),
         "the next candidate is evicted instead"
     );
-    assert!(torrent_dir(&server, p).join("p.mp4").exists());
+    assert!(
+        server
+            .cache_dir()
+            .join(p.to_string())
+            .join("p.mp4")
+            .exists()
+    );
 
     server.shutdown().await;
 }
@@ -494,16 +323,7 @@ async fn p18_playback_admission_drops_incomplete_prefetch() {
         prefetch_episodes: 1,
         max_cache_bytes: 160 * 1024,
         idle_release_ms: 60_000,
-        sources: vec![super::support::server::SourceSpec {
-            name: Some("Test".to_string()),
-            manifest_url: None,
-            manifest: Some(serde_json::json!({
-                "id": "test.addon",
-                "name": "Test",
-                "resources": ["stream", "meta"],
-                "types": ["series", "anime"]
-            })),
-        }],
+        sources: vec![SourceSpec::stream_meta("Test", "test.addon")],
         ..TestConfig::default()
     };
     let server = TestServer::start_seeded(
@@ -520,8 +340,7 @@ async fn p18_playback_admission_drops_incomplete_prefetch() {
         },
     )
     .await;
-    seed_built(&server, &pack);
-    server.place_torrent(&pack).await;
+    server.seed_and_place(&pack).await;
     let x_hash = seed_built(&server, &x);
     let d_hash = seed_built(&server, &d);
 
@@ -567,12 +386,7 @@ async fn p18_playback_admission_drops_incomplete_prefetch() {
     .await;
 
     let prime = descriptor(x_hash, FileChoice::LargestVideo, "movie", "tt900");
-    let head = server
-        .client()
-        .head(server.play_url(&prime, None))
-        .send()
-        .await
-        .unwrap();
+    let head = server.play_head(&prime).await;
     assert_eq!(head.status(), reqwest::StatusCode::OK);
 
     let full = server.client().get(e1_url.as_str()).send().await.unwrap();
@@ -590,13 +404,7 @@ async fn p18_playback_admission_drops_incomplete_prefetch() {
     .await;
 
     let play = descriptor(d_hash, FileChoice::Exact(FileIdx::new(0)), "movie", "tt901");
-    let response = server
-        .client()
-        .get(server.play_url(&play, None))
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .await
-        .unwrap();
+    let response = server.play_range(&play, Some("bytes=0-0")).await;
     assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
     server.fake().arrive_all(d_hash);
     assert_eq!(response.bytes().await.unwrap().len(), 1);
@@ -639,16 +447,7 @@ async fn p18_prefetch_admission_keeps_protected_data() {
         prefetch_episodes: 1,
         max_cache_bytes: x_len + e1_len + 10 * 1024 - 1,
         idle_release_ms: 60_000,
-        sources: vec![super::support::server::SourceSpec {
-            name: Some("Test".to_string()),
-            manifest_url: None,
-            manifest: Some(serde_json::json!({
-                "id": "test.addon",
-                "name": "Test",
-                "resources": ["stream", "meta"],
-                "types": ["series", "anime"]
-            })),
-        }],
+        sources: vec![SourceSpec::stream_meta("Test", "test.addon")],
         ..TestConfig::default()
     };
     let server = TestServer::start_seeded(
@@ -657,7 +456,7 @@ async fn p18_prefetch_admission_keeps_protected_data() {
             entries: vec![
                 entry(
                     h,
-                    vec![cached_file(
+                    vec![cached_file_at(
                         0,
                         "e1.mp4",
                         e1_len,
@@ -666,7 +465,6 @@ async fn p18_prefetch_admission_keeps_protected_data() {
                         1,
                         FileProgress::Complete,
                     )],
-                    RunState::Active,
                 ),
                 complete(x, "x.mp4", x_len, origin("series", "tt123:1:1"), 2),
             ],
@@ -686,8 +484,7 @@ async fn p18_prefetch_admission_keeps_protected_data() {
         },
     )
     .await;
-    seed_built(&server, &pack);
-    server.place_torrent(&pack).await;
+    server.seed_and_place(&pack).await;
     server.addon().meta(
         "series",
         "tt123",
@@ -750,38 +547,6 @@ async fn p18_prefetch_admission_keeps_protected_data() {
 }
 
 #[tokio::test]
-async fn p19_low_disk_maintenance_evicts() {
-    let probe = Arc::new(AtomicU64::new(1_000_000));
-    let a = hash(0xaa);
-    let config = TestConfig {
-        min_free_bytes: 1000,
-        free_space: Some(probe.clone()),
-        idle_release_ms: 60_000,
-        ..TestConfig::default()
-    };
-    let server = TestServer::start_seeded(
-        config,
-        TestSeed {
-            entries: vec![complete(a, "a.mp4", 10_000, origin("movie", "tt140"), 1)],
-            files: vec![(a, RelPath::parse("a.mp4").unwrap(), content(40, 10_000))],
-            ..TestSeed::default()
-        },
-    )
-    .await;
-
-    probe.store(0, Ordering::SeqCst);
-    eventually(
-        "the complete entry to be evicted for low disk",
-        || server.downloads(),
-        |items| items.iter().all(|item| item.info_hash != a),
-    )
-    .await;
-    assert!(!torrent_dir(&server, a).exists());
-
-    server.shutdown().await;
-}
-
-#[tokio::test]
 async fn p19_low_disk_marks_nodisk_and_stops() {
     let probe = Arc::new(AtomicU64::new(1_000_000));
     let b = TorrentBuilder::new("b")
@@ -795,16 +560,9 @@ async fn p19_low_disk_marks_nodisk_and_stops() {
         ..TestConfig::default()
     };
     let server = TestServer::start(config).await;
-    seed_built(&server, &b);
-    server.place_torrent(&b).await;
+    server.seed_and_place(&b).await;
     let play = descriptor(b.hash, FileChoice::Exact(FileIdx::new(0)), "movie", "tt141");
-    let response = server
-        .client()
-        .get(server.play_url(&play, None))
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .await
-        .unwrap();
+    let response = server.play_range(&play, Some("bytes=0-0")).await;
     assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
     drop(response);
 

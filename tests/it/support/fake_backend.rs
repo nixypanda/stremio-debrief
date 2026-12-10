@@ -323,11 +323,9 @@ struct Inner {
     stream_parked: AtomicU64,
     live_streams: AtomicU64,
     torrents: Mutex<HashMap<InfoHash, Torrent>>,
-    foreign: Mutex<HashSet<InfoHash>>,
     calls: Mutex<Vec<Call>>,
     ensures: Mutex<Vec<TorrentRef>>,
     removed: Mutex<Vec<(InfoHash, bool)>>,
-    exported: Mutex<Vec<InfoHash>>,
     next_failures: Mutex<Vec<(FakeMethod, BackendError)>>,
     all_failure: Mutex<Option<BackendError>>,
     hash_failures: Mutex<HashFailures>,
@@ -349,11 +347,9 @@ impl Inner {
             stream_parked: AtomicU64::new(0),
             live_streams: AtomicU64::new(0),
             torrents: Mutex::new(HashMap::new()),
-            foreign: Mutex::new(HashSet::new()),
             calls: Mutex::new(Vec::new()),
             ensures: Mutex::new(Vec::new()),
             removed: Mutex::new(Vec::new()),
-            exported: Mutex::new(Vec::new()),
             next_failures: Mutex::new(Vec::new()),
             all_failure: Mutex::new(None),
             hash_failures: Mutex::new(HashFailures::default()),
@@ -408,9 +404,6 @@ impl FakeBackend {
         self.inner.ensures.lock().unwrap().push(t.clone());
         if let Some(error) = self.take_failure(FakeMethod::Ensure) {
             return Err(error);
-        }
-        if self.inner.foreign.lock().unwrap().contains(&t.hash) {
-            return Err(BackendError::ForeignTorrent);
         }
         if let Some(error) = self
             .inner
@@ -477,7 +470,6 @@ impl FakeBackend {
             .torrent
             .clone()
             .ok_or_else(|| BackendError::Unavailable("no .torrent bytes".to_string()))?;
-        self.inner.exported.lock().unwrap().push(hash);
         Ok(bytes)
     }
 
@@ -605,13 +597,8 @@ impl FakeBackend {
     }
 
     fn statuses(&self) -> Vec<BackendTorrentStatus> {
-        let foreign = self.inner.foreign.lock().unwrap().clone();
         let torrents = self.inner.torrents.lock().unwrap();
-        let mut out: Vec<BackendTorrentStatus> = torrents
-            .values()
-            .filter(|torrent| !foreign.contains(&torrent.hash))
-            .map(Torrent::status)
-            .collect();
+        let mut out: Vec<BackendTorrentStatus> = torrents.values().map(Torrent::status).collect();
         out.sort_by_key(|status| status.hash);
         out
     }
@@ -886,14 +873,6 @@ impl FakeHandle {
         }
     }
 
-    pub fn set_metadata_pending(&self, hash: InfoHash, pending: bool) {
-        if pending {
-            self.hold_metadata(hash);
-        } else {
-            self.release_metadata(hash);
-        }
-    }
-
     pub fn metadata_polls(&self, hash: InfoHash) -> u32 {
         self.inner
             .torrents
@@ -932,23 +911,6 @@ impl FakeHandle {
             .get(&hash)
             .map(Gate::is_open)
             .unwrap_or(true)
-    }
-
-    pub fn release_bytes(&self, hash: InfoHash, idx: FileIdx, bytes: u64) {
-        let root = self.inner.cache_dir.clone();
-        let mut torrents = self.inner.torrents.lock().unwrap();
-        let Some(torrent) = torrents.get_mut(&hash) else {
-            return;
-        };
-        if !torrent.selected_set.contains(&idx) {
-            return;
-        }
-        let Some(len) = torrent.file_len(idx) else {
-            return;
-        };
-        let current = torrent.released.get(&idx).copied().unwrap_or(0);
-        let target = current.saturating_add(bytes).min(len);
-        torrent.release_to(&root, idx, target);
     }
 
     pub fn release_to(&self, hash: InfoHash, idx: FileIdx, target: u64) {
@@ -1050,32 +1012,6 @@ impl FakeHandle {
         }
     }
 
-    pub fn have_pieces(&self, hash: InfoHash) -> usize {
-        let torrents = self.inner.torrents.lock().unwrap();
-        let Some(torrent) = torrents.get(&hash) else {
-            return 0;
-        };
-        let Some(layout) = &torrent.layout else {
-            return 0;
-        };
-        let mut pieces: HashMap<u32, bool> = HashMap::new();
-        for idx in &torrent.selected {
-            let Ok(chosen) = layout.choose(&FileChoice::Exact(*idx)) else {
-                continue;
-            };
-            let released = torrent.released.get(idx).copied().unwrap_or(0);
-            let done = torrent.completed.contains(idx) || released >= chosen.len().get();
-            for (piece, end) in piece_ends(&chosen) {
-                let have = done || released > end;
-                pieces
-                    .entry(piece)
-                    .and_modify(|value| *value &= have)
-                    .or_insert(have);
-            }
-        }
-        pieces.values().filter(|have| **have).count()
-    }
-
     pub fn fail_next(&self, method: FakeMethod, error: BackendError) {
         self.inner
             .next_failures
@@ -1095,10 +1031,6 @@ impl FakeHandle {
             .unwrap()
             .ensure
             .insert(hash, error);
-    }
-
-    pub fn insert_foreign(&self, hash: InfoHash) {
-        self.inner.foreign.lock().unwrap().insert(hash);
     }
 
     pub fn drop_torrent(&self, hash: InfoHash) {
@@ -1222,15 +1154,7 @@ impl FakeHandle {
         self.removed()
     }
 
-    pub fn exported(&self) -> Vec<InfoHash> {
-        self.inner.exported.lock().unwrap().clone()
-    }
-
     pub fn status_of(&self, hash: InfoHash) -> Option<BackendTorrentStatus> {
-        let foreign = self.inner.foreign.lock().unwrap().clone();
-        if foreign.contains(&hash) {
-            return None;
-        }
         self.inner
             .torrents
             .lock()

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
+use axum::http::header::RANGE;
 use serde_json::Value;
 use stremio_debrief::addons::Addons;
 use stremio_debrief::config::Config;
@@ -33,6 +34,29 @@ pub struct SourceSpec {
     pub name: Option<String>,
     pub manifest_url: Option<String>,
     pub manifest: Option<Value>,
+}
+
+impl SourceSpec {
+    pub fn stream_meta(name: &str, id: &str) -> Self {
+        Self {
+            name: Some(name.to_string()),
+            manifest_url: None,
+            manifest: Some(serde_json::json!({
+                "id": id,
+                "name": name,
+                "resources": ["stream", "meta"],
+                "types": ["series", "anime"]
+            })),
+        }
+    }
+
+    pub fn on_addon(name: &str, manifest_url: String) -> Self {
+        Self {
+            name: Some(name.to_string()),
+            manifest_url: Some(manifest_url),
+            manifest: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -264,6 +288,32 @@ impl TestServer {
         tokio::fs::write(path, &built.bytes)
             .await
             .expect("a writable torrent file");
+    }
+
+    pub async fn seed_and_place(&self, built: &BuiltTorrent) -> InfoHash {
+        let hash = self.fake().seed(seed_of(built));
+        self.place_torrent(built).await;
+        hash
+    }
+
+    pub async fn play_range(
+        &self,
+        descriptor: &PlayDescriptor,
+        range: Option<&str>,
+    ) -> reqwest::Response {
+        let mut request = self.client().get(self.play_url(descriptor, None));
+        if let Some(range) = range {
+            request = request.header(RANGE, range);
+        }
+        request.send().await.expect("the server answers")
+    }
+
+    pub async fn play_head(&self, descriptor: &PlayDescriptor) -> reqwest::Response {
+        self.client()
+            .head(self.play_url(descriptor, None))
+            .send()
+            .await
+            .expect("the server answers")
     }
 
     pub async fn get(&self, path: &str) -> reqwest::Response {

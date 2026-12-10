@@ -1,21 +1,16 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 
-use super::{Gate, RecordedRequest};
+use super::Gate;
 
 struct WebSeedState {
     files: HashMap<String, Arc<Vec<u8>>>,
-    throttle: AtomicU64,
     gate: Gate,
-    requests: Mutex<Vec<RecordedRequest>>,
-    bytes_sent: AtomicU64,
 }
 
 pub struct WebSeed {
@@ -40,10 +35,7 @@ impl WebSeed {
         }
         let state = Arc::new(WebSeedState {
             files,
-            throttle: AtomicU64::new(0),
             gate: Gate::new(),
-            requests: Mutex::new(Vec::new()),
-            bytes_sent: AtomicU64::new(0),
         });
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -68,26 +60,8 @@ impl WebSeed {
         self.url.clone()
     }
 
-    pub fn file_url(&self, path: &str) -> Url {
-        self.url.join(path).expect("a valid file URL")
-    }
-
-    pub fn set_throttle(&self, bytes_per_second: Option<u64>) {
-        self.state
-            .throttle
-            .store(bytes_per_second.unwrap_or(0), Ordering::SeqCst);
-    }
-
     pub fn gate(&self) -> Gate {
         self.state.gate.clone()
-    }
-
-    pub fn requests(&self) -> Vec<RecordedRequest> {
-        self.state.requests.lock().expect("request log").clone()
-    }
-
-    pub fn bytes_sent(&self) -> u64 {
-        self.state.bytes_sent.load(Ordering::SeqCst)
     }
 }
 
@@ -168,21 +142,10 @@ async fn serve(mut stream: TcpStream, state: Arc<WebSeedState>) {
     } else {
         target
     };
-    let (path, query) = match target.split_once('?') {
-        Some((path, query)) => (path.to_string(), Some(query.to_string())),
-        None => (target, None),
+    let path = match target.split_once('?') {
+        Some((path, _)) => path.to_string(),
+        None => target,
     };
-    state
-        .requests
-        .lock()
-        .expect("request log")
-        .push(RecordedRequest {
-            method: Method::from_bytes(method.as_bytes()).unwrap_or(Method::GET),
-            path: path.clone(),
-            query,
-            headers: headers.clone(),
-            body: Vec::new(),
-        });
     let relative = percent_decode(path.trim_start_matches('/'));
     let file = state
         .files
@@ -237,15 +200,9 @@ async fn serve(mut stream: TcpStream, state: Arc<WebSeedState>) {
         return;
     }
     if method != "HEAD" && body_len > 0 {
-        let rate = state.throttle.load(Ordering::SeqCst);
-        let chunk = if rate == 0 {
-            64 * 1024
-        } else {
-            (rate / 10).clamp(1024, 64 * 1024) as usize
-        };
         let mut position = start;
         while position <= end {
-            let count = ((end - position + 1) as usize).min(chunk);
+            let count = ((end - position + 1) as usize).min(64 * 1024);
             let slice = &file[position as usize..position as usize + count];
             if stream.write_all(slice).await.is_err() {
                 return;
@@ -253,11 +210,7 @@ async fn serve(mut stream: TcpStream, state: Arc<WebSeedState>) {
             if stream.flush().await.is_err() {
                 return;
             }
-            state.bytes_sent.fetch_add(count as u64, Ordering::SeqCst);
             position += count as u64;
-            if rate > 0 {
-                tokio::time::sleep(Duration::from_secs_f64(count as f64 / rate as f64)).await;
-            }
         }
     }
     let _ = stream.shutdown().await;

@@ -49,7 +49,7 @@ src/
   service/        Debrief<B>: mod.rs (live state, mutations), streaming.rs, maintenance.rs
   ui.rs, http.rs  askama pages; axum router, range responses
 templates/, assets/, migrations/, nix/, scripts/
-tests/it/         one integration binary (main.rs); support/, parity/
+tests/it/         one integration binary (main.rs); support/
 ```
 
 ## Shell invariants

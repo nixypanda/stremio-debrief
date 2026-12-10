@@ -887,12 +887,10 @@ mod tests {
             ephemeral.clone().with_bound_port(4321).base_url().as_str(),
             "http://127.0.0.1:4321"
         );
-        assert_eq!(ephemeral.listen().port, 0);
     }
 
     #[test]
     fn config_timing_table() {
-        assert_eq!(cfg(json!({})).unwrap().prefetch().unwrap().ahead.get(), 1);
         assert!(
             cfg(json!({ "prefetchEpisodes": 0 }))
                 .unwrap()

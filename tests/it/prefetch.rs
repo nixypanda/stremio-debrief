@@ -1,39 +1,13 @@
 use axum::http::header::RANGE;
-use stremio_debrief::core::cache::Origin;
-use stremio_debrief::core::stremio::{
-    ContentRef, PlayDescriptor, SourceId, StremioType, encode_uri_component,
-};
-use stremio_debrief::core::torrent::{FileChoice, FileIdx, InfoHash, TorrentRef};
+use stremio_debrief::core::stremio::encode_uri_component;
+use stremio_debrief::core::torrent::{FileChoice, FileIdx, InfoHash};
 use stremio_debrief::service::{DownloadItem, DownloadStatus};
 
+use super::support::fixtures::{content_ref, descriptor_choice};
 use super::support::server::{
     SourceSpec, TestConfig, TestServer, assert_absent, eventually, first_stream_url, seed_built,
 };
 use super::support::torrent_builder::{BuiltTorrent, TorrentBuilder, content};
-
-fn origin(kind: &str, id: &str) -> Origin {
-    Origin {
-        content: ContentRef {
-            kind: StremioType::parse(kind).unwrap(),
-            id: id.parse().unwrap(),
-        },
-        source: SourceId::new("test.addon"),
-    }
-}
-
-fn descriptor(hash: InfoHash, choice: FileChoice, kind: &str, id: &str) -> PlayDescriptor {
-    PlayDescriptor {
-        torrent: TorrentRef {
-            hash,
-            choice,
-            trackers: Vec::new(),
-            web_seeds: Vec::new(),
-            private: false,
-            filename_hint: None,
-        },
-        origin: origin(kind, id),
-    }
-}
 
 fn pack() -> BuiltTorrent {
     TorrentBuilder::new("pack")
@@ -48,16 +22,7 @@ fn prefetch_config(ahead: u8) -> TestConfig {
     TestConfig {
         prefetch_episodes: ahead,
         idle_release_ms: 60_000,
-        sources: vec![SourceSpec {
-            name: Some("Test".to_string()),
-            manifest_url: None,
-            manifest: Some(serde_json::json!({
-                "id": "test.addon",
-                "name": "Test",
-                "resources": ["stream", "meta"],
-                "types": ["series", "anime"]
-            })),
-        }],
+        sources: vec![SourceSpec::stream_meta("Test", "test.addon")],
         ..TestConfig::default()
     }
 }
@@ -335,18 +300,13 @@ async fn p23_switching_cancels_obsolete_prefetch() {
     .await;
     assert_eq!(stream_requests(&server, "tt123:1:2"), 1);
 
-    let movie_play = descriptor(
+    let movie_play = descriptor_choice(
         movie_hash,
         FileChoice::Exact(FileIdx::new(0)),
-        "movie",
-        "tt500",
+        content_ref("movie", "tt500"),
+        "test.addon",
     );
-    let response = server
-        .client()
-        .get(server.play_url(&movie_play, None))
-        .send()
-        .await
-        .unwrap();
+    let response = server.play_range(&movie_play, None).await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     server.fake().complete_file(movie_hash, FileIdx::new(0));
     let _ = response.bytes().await.unwrap();
