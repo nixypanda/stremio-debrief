@@ -8,10 +8,30 @@
 let
   cfg = config.services.stremio-debrief;
   qbit = cfg.qbittorrent;
+  native = cfg.native;
   json = pkgs.formats.json { };
   settingsFile = json.generate "stremio-debrief-settings.json" cfg.settings;
   hasConfig = cfg.configFile != null;
   configPath = if hasConfig then cfg.configFile else "${cfg.stateDir}/config.json";
+  backendConfig =
+    if cfg.backend == "native" then
+      {
+        kind = "native";
+        inherit (native)
+          listenPort
+          dht
+          upnp
+          maxStreams
+          ;
+      }
+    else
+      {
+        kind = "qbittorrent";
+        url = qbit.url;
+      }
+      // lib.optionalAttrs (qbit.username != null) { inherit (qbit) username; }
+      // lib.optionalAttrs (qbit.category != null) { inherit (qbit) category; };
+  backendJson = builtins.toJSON backendConfig;
   tokenScript =
     if cfg.tokenFile != null then
       ''
@@ -56,7 +76,7 @@ let
       base_url="''${base_url%/}"
     done
     password_file=""
-    ${lib.optionalString (qbit.passwordFile != null) ''
+    ${lib.optionalString (cfg.backend == "qbittorrent" && qbit.passwordFile != null) ''
       password_file="$CREDENTIALS_DIRECTORY/qbittorrent-password"
     ''}
     config=${lib.escapeShellArg configPath}
@@ -65,21 +85,17 @@ let
       --arg cacheDir ${lib.escapeShellArg cfg.cacheDir} \
       --arg token "$token" \
       --arg baseUrl "$base_url" \
-      --arg backendUrl ${lib.escapeShellArg qbit.url} \
-      --arg username ${lib.escapeShellArg (if qbit.username == null then "" else qbit.username)} \
+      --argjson backend ${lib.escapeShellArg backendJson} \
       --arg passwordFile "$password_file" \
-      --arg category ${lib.escapeShellArg (if qbit.category == null then "" else qbit.category)} \
       '
         . + {
           stateDir: $stateDir,
           cacheDir: $cacheDir,
           token: $token,
           baseUrl: $baseUrl,
-          backend: { kind: "qbittorrent", url: $backendUrl }
+          backend: $backend
         }
-        | if $username == "" then . else .backend.username = $username end
         | if $passwordFile == "" then . else .backend.passwordFile = $passwordFile end
-        | if $category == "" then . else .backend.category = $category end
       ' \
       ${settingsFile} > "$config.tmp"
     chmod 600 "$config.tmp"
@@ -96,7 +112,7 @@ let
   credentials =
     lib.optional (!hasConfig && cfg.tokenFile != null) "token:${cfg.tokenFile}"
     ++ lib.optional (
-      !hasConfig && qbit.passwordFile != null
+      !hasConfig && cfg.backend == "qbittorrent" && qbit.passwordFile != null
     ) "qbittorrent-password:${qbit.passwordFile}";
   qbitAuthority =
     let
@@ -111,13 +127,15 @@ let
     ]
     || lib.hasPrefix "[::1]" qbitAuthority;
   qbitServices = lib.optional (
-    qbitLocal && config.systemd.services ? qbittorrent
+    cfg.backend == "qbittorrent" && qbitLocal && config.systemd.services ? qbittorrent
   ) "qbittorrent.service";
-  secretPaths = lib.filter (path: path != null) [
-    cfg.tokenFile
-    cfg.configFile
-    qbit.passwordFile
-  ];
+  secretPaths = lib.filter (path: path != null) (
+    [
+      cfg.tokenFile
+      cfg.configFile
+    ]
+    ++ lib.optional (cfg.backend == "qbittorrent") qbit.passwordFile
+  );
 in
 {
   options.services.stremio-debrief = {
@@ -139,7 +157,7 @@ in
     group = lib.mkOption {
       type = lib.types.str;
       default = "stremio";
-      description = "Group that runs the service and owns the cache directory. qBittorrent must be in this group to write to the cache.";
+      description = "Group that runs the service and owns the cache directory. qBittorrent must be in this group when the qBittorrent backend is used.";
     };
 
     stateDir = lib.mkOption {
@@ -151,7 +169,7 @@ in
     cacheDir = lib.mkOption {
       type = lib.types.str;
       default = "/var/cache/stremio-debrief";
-      description = "Downloaded media. Shared with qBittorrent through the configured group.";
+      description = "Downloaded media. Shared with qBittorrent through the configured group when the qBittorrent backend is used.";
     };
 
     tokenFile = lib.mkOption {
@@ -163,7 +181,7 @@ in
     configFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Complete private runtime JSON configuration; it overrides settings, tokenFile and qbittorrent.*. Must be readable by the service user and must not be a Nix store path. With this option, configure the firewall and directories yourself.";
+      description = "Complete private runtime JSON configuration; it overrides settings, tokenFile and the backend options. Must be readable by the service user and must not be a Nix store path. With this option, configure the firewall and directories yourself.";
     };
 
     settings = lib.mkOption {
@@ -175,7 +193,39 @@ in
     openFirewall = lib.mkOption {
       type = lib.types.bool;
       default = false;
-      description = "Open the configured TCP port. Requires configFile to be null.";
+      description = "Open the HTTP port and, with the native backend, the BitTorrent listen port (TCP, plus UDP when the DHT is on). Requires configFile to be null.";
+    };
+
+    backend = lib.mkOption {
+      type = lib.types.enum [
+        "native"
+        "qbittorrent"
+      ];
+      default = "native";
+      description = "Torrent backend: the embedded native engine (librqbit) or an external qBittorrent.";
+    };
+
+    native = {
+      listenPort = lib.mkOption {
+        type = lib.types.port;
+        default = 4240;
+        description = "BitTorrent listen port: TCP, and UDP as well when the DHT is on.";
+      };
+      dht = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Enable the DHT.";
+      };
+      upnp = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Ask the router to forward listenPort with UPnP.";
+      };
+      maxStreams = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 64;
+        description = "Streaming capacity. The engine reserves maxStreams + 8 worker permits shared with piece writes, adds and hash checks, so keep it above the number of simultaneous players you expect.";
+      };
     };
 
     qbittorrent = {
@@ -242,9 +292,13 @@ in
       "d ${cfg.cacheDir} 2770 ${cfg.user} ${cfg.group} - -"
     ];
 
-    networking.firewall.allowedTCPPorts = lib.mkIf (cfg.openFirewall && !hasConfig) [
-      cfg.settings.port
-    ];
+    networking.firewall.allowedTCPPorts = lib.mkIf (cfg.openFirewall && !hasConfig) (
+      [ cfg.settings.port ] ++ lib.optional (cfg.backend == "native") native.listenPort
+    );
+
+    networking.firewall.allowedUDPPorts = lib.mkIf (
+      cfg.openFirewall && !hasConfig && cfg.backend == "native" && native.dht
+    ) [ native.listenPort ];
 
     systemd.services.stremio-debrief = {
       description = "stremio-debrief local torrent cache";

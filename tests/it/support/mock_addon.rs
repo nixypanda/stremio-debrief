@@ -7,7 +7,7 @@ use axum::response::IntoResponse;
 use axum::routing::any;
 use serde_json::Value;
 
-use stremio_debrief::core::stremio::encode_uri_component;
+use stremio_debrief::stdx::encoding::encode_uri_component;
 
 use super::{RecordedRequest, Reply};
 

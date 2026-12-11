@@ -3,15 +3,16 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use stremio_debrief::addons::{AddonError, Addons};
-use stremio_debrief::core::prefetch::{Meta, MetaVideo};
-use stremio_debrief::core::stremio::{
+use stremio_debrief::domain::prefetch::{Meta, MetaVideo};
+use stremio_debrief::domain::stremio::{
     AddonFlavor, AddonManifest, ContentRef, ManifestUrl, ResourceScope, SourceId, SourceLabel,
-    StreamAddonUrl, StreamCandidate, StremioType, encode_uri_component,
+    StreamAddonUrl, StreamCandidate, StremioType,
 };
-use stremio_debrief::core::torrent::{
+use stremio_debrief::domain::torrent::{
     FileChoice, FileIdx, InfoHash, Tracker, WebSeed, parse_torrent_file,
 };
+use stremio_debrief::infra::addons::{AddonError, Addons};
+use stremio_debrief::stdx::encoding::encode_uri_component;
 
 use crate::support::mock_addon::MockAddon;
 use crate::support::{Gate, Reply};
@@ -455,10 +456,12 @@ async fn s_streams_manifest_query_preserved() {
         flavor: AddonFlavor::Generic,
         manifest: manifest("A", Some("a"), true, true),
     };
-    let addons = make_addons(&dir, vec![source.clone()]);
+    let metadata = ManifestUrl::parse(&mock.manifest_url()).expect("metadata url");
+    let addons = addons_with(&dir, vec![source.clone()], Some(metadata));
     mock.stream("series", "tt1:1:1", json!([{"infoHash": H}]));
     mock.meta("series", "tt1:1:1", json!({"id": "tt1", "videos": []}));
     addons.streams(&series("tt1:1:1")).await;
+    addons.meta_sources(&kind("series"), "tt1:1:1").await;
     addons
         .meta(&source.url, &kind("series"), "tt1:1:1")
         .await
@@ -479,27 +482,6 @@ async fn s_streams_manifest_query_preserved() {
         .find(|request| request.path == meta_path("series", "tt1:1:1"))
         .expect("meta request");
     assert_eq!(meta_request.query.as_deref(), Some("setting=preserved&x=1"));
-}
-
-#[tokio::test]
-async fn s_manifest_never_fetched() {
-    let mock = MockAddon::start().await;
-    let dir = state_dir();
-    let metadata = ManifestUrl::parse(&mock.manifest_url()).expect("metadata url");
-    let source = source(
-        &mock,
-        "/manifest.json",
-        manifest("A", Some("a"), true, true),
-    );
-    let addons = addons_with(&dir, vec![source.clone()], Some(metadata));
-    mock.stream("series", "tt1:1:1", json!([{"infoHash": H}]));
-    mock.meta("series", "tt1:1:1", json!({"id": "tt1", "videos": []}));
-    addons.streams(&series("tt1:1:1")).await;
-    addons.meta_sources(&kind("series"), "tt1:1:1").await;
-    addons
-        .meta(&source.url, &kind("series"), "tt1:1:1")
-        .await
-        .expect("meta");
     assert!(
         mock.requests()
             .iter()

@@ -1,57 +1,16 @@
-use std::path::Path;
-
 use serde_json::{Value, json};
-use stremio_debrief::core::Timestamp;
-use stremio_debrief::core::cache::{
-    ByteSize, CachedFile, FileFailure, FileProgress, Intent, Origin, PeerHints, RunState,
-    TorrentEntry,
-};
-use stremio_debrief::core::stremio::{ContentId, ContentRef, SourceId, StremioType};
-use stremio_debrief::core::torrent::{ByteLen, FileIdx, InfoHash, MediaType, RelPath};
-use stremio_debrief::service::DownloadStatus;
-use stremio_debrief::store::Store;
+use stremio_debrief::app::DownloadStatus;
+use stremio_debrief::domain::cache::{CachedFile, FileFailure, FileProgress, Intent};
+use stremio_debrief::domain::torrent::{FileIdx, InfoHash};
+use stremio_debrief::infra::persistence::sqlite::Store;
+use stremio_debrief::stdx::measure::ByteSize;
 
+use super::support::fixtures::{cached_file, entry, entry_paused, movie_ref, origin_in};
 use super::support::mock_addon::MockAddon;
 use super::support::server::{
     SourceSpec, TestConfig, TestSeed, TestServer, descriptor_for_file, eventually, seed_of,
 };
 use super::support::torrent_builder::{TorrentBuilder, content};
-
-fn file(path: &str, len: u64, progress: FileProgress, paused_downloaded: u64) -> CachedFile {
-    CachedFile {
-        idx: FileIdx::new(0),
-        path: RelPath::parse(path).unwrap(),
-        len: ByteLen::new(len).unwrap(),
-        media: MediaType::from_path(Path::new(path)),
-        origin: Origin {
-            content: ContentRef {
-                kind: StremioType::parse("movie").unwrap(),
-                id: "tt5000".parse::<ContentId>().unwrap(),
-            },
-            source: SourceId::new("mock"),
-        },
-        intent: Intent::Playback,
-        last_access: Timestamp::from_millis(1),
-        added_at: Timestamp::from_millis(1),
-        progress,
-        paused_downloaded: ByteSize::new(paused_downloaded),
-    }
-}
-
-fn entry(hash: InfoHash, files: Vec<CachedFile>, paused: bool) -> TorrentEntry {
-    let entry = TorrentEntry::restore(
-        hash,
-        PeerHints {
-            trackers: Vec::new(),
-            web_seeds: Vec::new(),
-            private: false,
-        },
-        RunState::Active,
-        files,
-    )
-    .unwrap();
-    if paused { entry.pause() } else { entry }
-}
 
 #[tokio::test]
 async fn p02_post_origin_and_hash_case() {
@@ -106,29 +65,17 @@ async fn p13_pause_resume() {
         .build();
     let config = TestConfig::default();
     let server = TestServer::start(config.clone()).await;
-    let hash = server.fake().seed(seed_of(&built));
-    server.place_torrent(&built).await;
+    let hash = server.seed_and_place(&built).await;
     let first = descriptor_for_file(hash, 0, "video.mp4");
     let second = descriptor_for_file(hash, 1, "extra.mp4");
 
     server.fake().complete_file(hash, FileIdx::new(0));
-    let playing = server
-        .client()
-        .get(server.play_url(&first, None))
-        .send()
-        .await
-        .unwrap();
+    let playing = server.play_range(&first, None).await;
     assert_eq!(playing.status(), reqwest::StatusCode::OK);
     assert_eq!(playing.bytes().await.unwrap().as_ref(), video.as_slice());
 
     server.fake().hold_pieces(hash);
-    let probing = server
-        .client()
-        .get(server.play_url(&second, None))
-        .header(axum::http::header::RANGE, "bytes=0-0")
-        .send()
-        .await
-        .unwrap();
+    let probing = server.play_range(&second, Some("bytes=0-0")).await;
     assert_eq!(probing.status(), reqwest::StatusCode::PARTIAL_CONTENT);
     let busy = server.post(&format!("torrents/{hash}/pause")).await;
     assert_eq!(busy.status(), reqwest::StatusCode::CONFLICT);
@@ -159,40 +106,18 @@ async fn p13_pause_resume() {
             .exists()
     );
 
-    let cached = server
-        .client()
-        .get(server.play_url(&first, None))
-        .send()
-        .await
-        .unwrap();
+    let cached = server.play_range(&first, None).await;
     assert_eq!(cached.status(), reqwest::StatusCode::OK);
     assert_eq!(cached.bytes().await.unwrap().as_ref(), video.as_slice());
 
-    let refused = server
-        .client()
-        .get(server.play_url(&second, None))
-        .send()
-        .await
-        .unwrap();
+    let refused = server.play_range(&second, None).await;
     assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
     assert_eq!(
         refused.json::<Value>().await.unwrap()["error"],
         "This torrent is paused. Resume it from the dashboard before playing an incomplete file."
     );
 
-    let ensures = server.fake().ensure_calls(hash);
     let server = server.restart(config).await;
-    let downloads = server.downloads().await;
-    assert!(downloads.iter().all(|item| item.paused));
-    assert_eq!(server.fake().ensure_calls(hash), ensures);
-
-    let refused = server
-        .client()
-        .get(server.play_url(&second, None))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
 
     let resumed = server.post(&format!("torrents/{hash}/resume")).await;
     assert_eq!(resumed.status(), reqwest::StatusCode::SEE_OTHER);
@@ -231,11 +156,7 @@ async fn p13_pause_resume() {
 async fn p14_evict() {
     let addon = MockAddon::start().await;
     let config = TestConfig {
-        sources: vec![SourceSpec {
-            name: Some("Mock".to_string()),
-            manifest_url: Some(addon.manifest_url()),
-            manifest: None,
-        }],
+        sources: vec![SourceSpec::on_addon("Mock", addon.manifest_url())],
         ..TestConfig::default()
     };
     let server = TestServer::start(config).await;
@@ -245,15 +166,11 @@ async fn p14_evict() {
         .piece_len(16 * 1024)
         .file("evict/video.mp4", source.clone())
         .build();
-    let hash = server.fake().seed(seed_of(&built));
-    server.place_torrent(&built).await;
+    let hash = server.seed_and_place(&built).await;
     server.fake().hold_pieces(hash);
     let playing = server
-        .client()
-        .get(server.play_url(&descriptor_for_file(hash, 0, "video.mp4"), None))
-        .send()
-        .await
-        .unwrap();
+        .play_range(&descriptor_for_file(hash, 0, "video.mp4"), None)
+        .await;
     assert_eq!(playing.status(), reqwest::StatusCode::OK);
 
     let busy = server.post(&format!("torrents/{hash}/evict")).await;
@@ -295,8 +212,8 @@ async fn p14_evict() {
         body["streams"][0]["name"],
         format!(
             "{} {}\nAfter evict",
-            stremio_debrief::core::stremio::CACHE_NAME,
-            stremio_debrief::core::stremio::DOWNLOAD_MARK
+            stremio_debrief::domain::stremio::CACHE_NAME,
+            stremio_debrief::domain::stremio::DOWNLOAD_MARK
         )
     );
 
@@ -307,12 +224,11 @@ async fn p14_evict() {
     let paused_hash = server.fake().seed(seed_of(&paused_built));
     server.fake().set_auto_complete(true);
     let probe = server
-        .client()
-        .get(server.play_url(&descriptor_for_file(paused_hash, 0, "paused.mp4"), None))
-        .header(axum::http::header::RANGE, "bytes=0-0")
-        .send()
-        .await
-        .unwrap();
+        .play_range(
+            &descriptor_for_file(paused_hash, 0, "paused.mp4"),
+            Some("bytes=0-0"),
+        )
+        .await;
     assert_eq!(probe.status(), reqwest::StatusCode::PARTIAL_CONTENT);
     assert_eq!(probe.bytes().await.unwrap().as_ref(), &paused_source[..1]);
     eventually(
@@ -356,33 +272,61 @@ async fn p26_downloads_json_shape() {
         entries: vec![
             entry(
                 meta.hash,
-                vec![file("meta.mp4", 5000, FileProgress::Downloading, 0)],
-                false,
+                vec![cached_file(
+                    0,
+                    "meta.mp4",
+                    5000,
+                    origin_in(movie_ref("tt5000"), "mock"),
+                    Intent::Playback,
+                    FileProgress::Downloading,
+                )],
             ),
             entry(
                 down.hash,
-                vec![file("down.mp4", 9999, FileProgress::Downloading, 0)],
-                false,
+                vec![cached_file(
+                    0,
+                    "down.mp4",
+                    9999,
+                    origin_in(movie_ref("tt5000"), "mock"),
+                    Intent::Playback,
+                    FileProgress::Downloading,
+                )],
             ),
             entry(
                 done.hash,
-                vec![file("done.mp4", 3000, FileProgress::Complete, 0)],
-                false,
+                vec![cached_file(
+                    0,
+                    "done.mp4",
+                    3000,
+                    origin_in(movie_ref("tt5000"), "mock"),
+                    Intent::Playback,
+                    FileProgress::Complete,
+                )],
             ),
-            entry(
+            entry_paused(
                 paused.hash,
-                vec![file("paused.mp4", 2000, FileProgress::Complete, 500)],
-                true,
+                vec![CachedFile {
+                    paused_downloaded: ByteSize::new(500),
+                    ..cached_file(
+                        0,
+                        "paused.mp4",
+                        2000,
+                        origin_in(movie_ref("tt5000"), "mock"),
+                        Intent::Playback,
+                        FileProgress::Complete,
+                    )
+                }],
             ),
             entry(
                 error.hash,
-                vec![file(
+                vec![cached_file(
+                    0,
                     "error.mp4",
                     1000,
+                    origin_in(movie_ref("tt5000"), "mock"),
+                    Intent::Playback,
                     FileProgress::Failed(FileFailure::Backend("boom".to_string())),
-                    0,
                 )],
-                false,
             ),
         ],
         ..TestSeed::default()

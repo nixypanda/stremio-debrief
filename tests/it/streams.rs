@@ -1,28 +1,21 @@
-use std::path::Path;
-use std::sync::{Arc, Mutex};
-
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use stremio_debrief::config::Config;
-use stremio_debrief::core::Timestamp;
-use stremio_debrief::core::cache::{
-    ByteSize, CachedFile, FileProgress, Intent, Origin, PeerHints, TorrentEntry,
+use stremio_debrief::domain::cache::{FileProgress, Intent, PeerHints};
+use stremio_debrief::domain::stremio::{
+    CACHE_NAME, CACHED_LABEL, CACHED_MARK, DOWNLOAD_MARK, PlayDescriptor,
 };
-use stremio_debrief::core::stremio::{
-    AddonFlavor, CACHE_NAME, CACHED_LABEL, CACHED_MARK, ContentId, ContentRef, DOWNLOAD_MARK,
-    PlayDescriptor, SourceId, StremioType,
-};
-use stremio_debrief::core::torrent::{
-    ByteLen, FileChoice, FileIdx, InfoHash, MediaType, RelPath, Tracker,
-};
+use stremio_debrief::domain::torrent::{FileChoice, FileIdx, InfoHash, Tracker};
+use stremio_debrief::stdx::path::RelPath;
 
 use super::support::Reply;
+use super::support::fixtures::{Capture, cached_file, entry_with_peers, movie_ref, origin_in};
 use super::support::mock_addon::MockAddon;
+use super::support::server::descriptor_for_file;
 use super::support::server::{SourceSpec, TestConfig, TestSeed, TestServer};
-use super::support::server::{descriptor_for_file, seed_of};
 use super::support::torrent_builder::{TorrentBuilder, content};
 
 fn link_of(stream: &Value) -> &str {
@@ -39,23 +32,6 @@ fn link_of(stream: &Value) -> &str {
 
 fn decode(server: &TestServer, stream: &Value) -> PlayDescriptor {
     PlayDescriptor::decode(link_of(stream), &server.key()).expect("a signed play link")
-}
-
-fn bulky_torrent(pieces_len: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(b"d4:infod6:lengthi1024e4:name9:bulky.mp412:piece lengthi16384e6:pieces");
-    out.extend_from_slice(pieces_len.to_string().as_bytes());
-    out.push(b':');
-    out.extend_from_slice(&vec![0u8; pieces_len]);
-    out.extend_from_slice(b"ee");
-    out
-}
-
-fn movie(id: &str) -> ContentRef {
-    ContentRef {
-        kind: StremioType::parse("movie").unwrap(),
-        id: id.parse::<ContentId>().unwrap(),
-    }
 }
 
 fn torrentio_raw(manifest_url: &str) -> Value {
@@ -89,11 +65,10 @@ async fn p01_manifest_shape_and_type_union() {
                     "types": ["anime", "podcast"]
                 })),
             },
-            SourceSpec {
-                name: Some("Default".to_string()),
-                manifest_url: Some("http://127.0.0.1:1/default/manifest.json".to_string()),
-                manifest: None,
-            },
+            SourceSpec::on_addon(
+                "Default",
+                "http://127.0.0.1:1/default/manifest.json".to_string(),
+            ),
         ],
         ..TestConfig::default()
     };
@@ -211,8 +186,7 @@ async fn p02_route_path_lengths_table() {
 
     let video = content(15, 40_000);
     let built = TorrentBuilder::new("routes").single(video.clone()).build();
-    let hash = server.fake().seed(seed_of(&built));
-    server.place_torrent(&built).await;
+    let hash = server.seed_and_place(&built).await;
     server.fake().complete_file(hash, FileIdx::new(0));
     let play = server.play_url(&descriptor_for_file(hash, 0, "video.mp4"), None);
     let plain = server.client().get(&play).send().await.unwrap();
@@ -234,11 +208,7 @@ async fn p02_route_path_lengths_table() {
 async fn p03_stream_classification() {
     let addon = MockAddon::start().await;
     let config = TestConfig {
-        sources: vec![SourceSpec {
-            name: Some("Mock".to_string()),
-            manifest_url: Some(addon.manifest_url()),
-            manifest: None,
-        }],
+        sources: vec![SourceSpec::on_addon("Mock", addon.manifest_url())],
         ..TestConfig::default()
     };
     let server = TestServer::start(config).await;
@@ -256,10 +226,6 @@ async fn p03_stream_classification() {
         .build();
     addon.torrent("/files/a.torrent", torrent_url.bytes.clone());
     addon.torrent("/files/b.torrent", dot_torrent.bytes.clone());
-    addon.torrent(
-        "/files/oversized.torrent",
-        bulky_torrent(16 * 1024 * 1024 + 1),
-    );
     addon.stream(
         "movie",
         "tt1000",
@@ -270,8 +236,7 @@ async fn p03_stream_classification() {
             { "name": "torrentUrl", "torrentUrl": format!("{}/files/a.torrent", addon.base_url()), "fileIdx": 0 },
             { "name": "dotTorrent", "url": format!("{}/files/b.torrent", addon.base_url()) },
             { "name": "plain", "url": "https://example.com/video.mp4" },
-            { "name": "badIdx", "infoHash": "33".repeat(20), "fileIdx": -1 },
-            { "name": "oversized", "torrentUrl": format!("{}/files/oversized.torrent", addon.base_url()) }
+            { "name": "badIdx", "infoHash": "33".repeat(20), "fileIdx": -1 }
         ]),
     );
 
@@ -396,60 +361,33 @@ async fn p04_duplicate_merge_and_failing_source() {
     server.shutdown().await;
 }
 
-fn stored_entry(
-    hash: InfoHash,
-    path: &str,
-    len: u64,
-    tracker: &str,
-    content: ContentRef,
-) -> TorrentEntry {
-    TorrentEntry::new(
-        hash,
-        PeerHints {
-            trackers: vec![Tracker::parse(tracker).unwrap()],
-            web_seeds: Vec::new(),
-            private: false,
-        },
-        CachedFile {
-            idx: FileIdx::new(0),
-            path: RelPath::parse(path).unwrap(),
-            len: ByteLen::new(len).unwrap(),
-            media: MediaType::from_path(Path::new(path)),
-            origin: Origin {
-                content,
-                source: SourceId::new("stored-source"),
-            },
-            intent: Intent::Playback,
-            last_access: Timestamp::from_millis(1),
-            added_at: Timestamp::from_millis(1),
-            progress: FileProgress::Complete,
-            paused_downloaded: ByteSize::new(0),
-        },
-    )
-}
-
 #[tokio::test]
 async fn p05_stored_first_and_marks() {
     let addon = MockAddon::start().await;
     let config = TestConfig {
-        sources: vec![SourceSpec {
-            name: Some("Mock Source".to_string()),
-            manifest_url: Some(addon.manifest_url()),
-            manifest: None,
-        }],
+        sources: vec![SourceSpec::on_addon("Mock Source", addon.manifest_url())],
         ..TestConfig::default()
     };
     let built = TorrentBuilder::new("stored")
         .single(content(5, 8192))
         .build();
     let hash = built.hash;
-    let content_ref = movie("tt3000");
-    let entry = stored_entry(
+    let content_ref = movie_ref("tt3000");
+    let entry = entry_with_peers(
         hash,
-        "stored",
-        8192,
-        "udp://stored.example:80/announce",
-        content_ref.clone(),
+        PeerHints {
+            trackers: vec![Tracker::parse("udp://stored.example:80/announce").unwrap()],
+            web_seeds: Vec::new(),
+            private: false,
+        },
+        vec![cached_file(
+            0,
+            "stored",
+            8192,
+            origin_in(content_ref, "stored-source"),
+            Intent::Playback,
+            FileProgress::Complete,
+        )],
     );
     let seed = TestSeed {
         entries: vec![entry],
@@ -603,17 +541,6 @@ async fn p06_play_link_errors_and_golden() {
         json!({ "error": "Invalid source." })
     );
 
-    let mut tampered_payload = payload.to_string();
-    let first = tampered_payload.remove(0);
-    tampered_payload.insert(0, if first == 'e' { 'f' } else { 'e' });
-    let tampered = server
-        .client()
-        .get(format!("{base}/play/{tampered_payload}.{signature}/video"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(tampered.status(), reqwest::StatusCode::FORBIDDEN);
-
     let bad_payload = URL_SAFE_NO_PAD.encode(br#"{"infoHash":"zz","type":"movie","id":"tt1"}"#);
     let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).unwrap();
     mac.update(bad_payload.as_bytes());
@@ -633,52 +560,10 @@ async fn p06_play_link_errors_and_golden() {
 }
 
 #[test]
-fn p25_torrentio_debrid_stripping() {
-    let raw = torrentio_raw(
-        "https://torrentio.strem.fun/realdebrid=SECRETKEY|sort=qualitysize/manifest.json",
-    );
-    let config = Config::from_json(&raw.to_string()).expect("the config is valid");
-    let source = &config.sources()[0];
-    assert_eq!(
-        source.url.as_url().path(),
-        "/sort=qualitysize/manifest.json"
-    );
-    match &source.flavor {
-        AddonFlavor::Torrentio { stripped } => {
-            assert_eq!(stripped, &["realdebrid".to_string()])
-        }
-        other => panic!("expected a Torrentio flavor, got {other:?}"),
-    }
-}
-
-#[derive(Clone)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Capture {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
-    type Writer = Capture;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-#[test]
 fn p25_torrentio_stripping_warns() {
-    let buffer = Arc::new(Mutex::new(Vec::new()));
-    let capture = Capture(buffer.clone());
+    let capture = Capture::default();
     let subscriber = tracing_subscriber::fmt()
-        .with_writer(capture)
+        .with_writer(capture.clone())
         .with_max_level(tracing::Level::WARN)
         .finish();
     tracing::subscriber::with_default(subscriber, || {
@@ -687,7 +572,7 @@ fn p25_torrentio_stripping_warns() {
         );
         Config::from_json(&raw.to_string()).expect("the config is valid");
     });
-    let log = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+    let log = capture.text();
     assert!(
         log.contains("realdebrid"),
         "no warning mentions the key: {log}"

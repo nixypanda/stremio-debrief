@@ -15,15 +15,15 @@
       aws-lc-system = pkgs: import ./nix/aws-lc-system.nix { inherit pkgs; };
     in
     {
-      formatter = forAllSystems (pkgs: pkgs.nixfmt);
+      formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
             cargo
             clippy
+            just
             nixfmt
-            nodejs_24
             pkg-config
             qbittorrent-nox
             rust-analyzer
@@ -35,15 +35,6 @@
             sqlite
           ];
           AWS_LC_SYS_SYSTEM_DIR = "${aws-lc-system pkgs}";
-          shellHook = ''
-            if [ -z "''${STREMIO_LOCAL_DEBRID_SRC:-}" ]; then
-              dir="$PWD"
-              while [ "$dir" != "/" ] && [ ! -e "$dir/flake.nix" ]; do
-                dir="$(dirname "$dir")"
-              done
-              export STREMIO_LOCAL_DEBRID_SRC="$dir/../stremio-local-debrid"
-            fi
-          '';
         };
       });
 

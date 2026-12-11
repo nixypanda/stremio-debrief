@@ -7,10 +7,13 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 pub mod fake_backend;
+pub mod fixtures;
 pub mod mock_addon;
+pub mod native;
 pub mod qbit;
 pub mod server;
 pub mod torrent_builder;
+pub mod tracker;
 pub mod web_seed;
 
 #[derive(Clone)]

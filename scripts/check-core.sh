@@ -6,7 +6,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 status=0
 
-find "$root/src/core" -name '*.rs' -type f | sort > "$work/files"
+{ find "$root/src/domain" -name '*.rs' -type f; find "$root/src/stdx" -name '*.rs' -type f; } | sort > "$work/files"
 
 while IFS= read -r file; do
   tr -d '[:space:]' < "$file" > "$work/stripped"
@@ -15,6 +15,21 @@ while IFS= read -r file; do
     echo "forbidden crate in $file" >&2
     status=1
   fi
+
+  case "$file" in
+    */src/domain/*)
+      if grep -Eq 'crate::(infra|app|web|config)' "$work/stripped"; then
+        echo "domain must not import shell modules in $file" >&2
+        status=1
+      fi
+      ;;
+    */src/stdx/*)
+      if grep -Eq 'crate::domain' "$work/stripped"; then
+        echo "stdx must not import domain in $file" >&2
+        status=1
+      fi
+      ;;
+  esac
 
   if grep -Eq 'stdas' "$work/stripped"; then
     echo "forbidden 'std as' in $file" >&2

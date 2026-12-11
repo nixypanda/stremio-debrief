@@ -5,18 +5,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
+use axum::http::header::RANGE;
 use serde_json::Value;
-use stremio_debrief::addons::Addons;
+use stremio_debrief::app::{Debrief, DownloadItem, FreeSpace, Statvfs};
 use stremio_debrief::config::Config;
-use stremio_debrief::core::cache::{Origin, TorrentEntry};
-use stremio_debrief::core::prefetch::PlaybackCursor;
-use stremio_debrief::core::stremio::{
-    ContentId, ContentRef, PlayDescriptor, PlayKey, SourceId, StremioType, encode_uri_component,
+use stremio_debrief::domain::cache::TorrentEntry;
+use stremio_debrief::domain::prefetch::PlaybackCursor;
+use stremio_debrief::domain::stremio::{
+    ContentId, ContentRef, Origin, PlayDescriptor, PlayKey, SourceId, StremioType,
 };
-use stremio_debrief::core::torrent::{FileChoice, FileIdx, InfoHash, RelPath, TorrentRef};
-use stremio_debrief::http::router;
-use stremio_debrief::service::{Debrief, DownloadItem, FreeSpace, Statvfs};
-use stremio_debrief::store::Store;
+use stremio_debrief::domain::torrent::{FileChoice, FileIdx, InfoHash, TorrentRef};
+use stremio_debrief::infra::addons::Addons;
+use stremio_debrief::infra::persistence::sqlite::Store;
+use stremio_debrief::stdx::encoding::encode_uri_component;
+use stremio_debrief::stdx::path::RelPath;
+use stremio_debrief::web::router;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -33,6 +36,29 @@ pub struct SourceSpec {
     pub name: Option<String>,
     pub manifest_url: Option<String>,
     pub manifest: Option<Value>,
+}
+
+impl SourceSpec {
+    pub fn stream_meta(name: &str, id: &str) -> Self {
+        Self {
+            name: Some(name.to_string()),
+            manifest_url: None,
+            manifest: Some(serde_json::json!({
+                "id": id,
+                "name": name,
+                "resources": ["stream", "meta"],
+                "types": ["series", "anime"]
+            })),
+        }
+    }
+
+    pub fn on_addon(name: &str, manifest_url: String) -> Self {
+        Self {
+            name: Some(name.to_string()),
+            manifest_url: Some(manifest_url),
+            manifest: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -225,6 +251,10 @@ impl TestServer {
         &self.handle
     }
 
+    pub fn debrief(&self) -> Arc<Debrief<FakeBackend>> {
+        self.debrief.clone()
+    }
+
     pub fn addon(&self) -> &MockAddon {
         &self.addon
     }
@@ -260,6 +290,32 @@ impl TestServer {
         tokio::fs::write(path, &built.bytes)
             .await
             .expect("a writable torrent file");
+    }
+
+    pub async fn seed_and_place(&self, built: &BuiltTorrent) -> InfoHash {
+        let hash = self.fake().seed(seed_of(built));
+        self.place_torrent(built).await;
+        hash
+    }
+
+    pub async fn play_range(
+        &self,
+        descriptor: &PlayDescriptor,
+        range: Option<&str>,
+    ) -> reqwest::Response {
+        let mut request = self.client().get(self.play_url(descriptor, None));
+        if let Some(range) = range {
+            request = request.header(RANGE, range);
+        }
+        request.send().await.expect("the server answers")
+    }
+
+    pub async fn play_head(&self, descriptor: &PlayDescriptor) -> reqwest::Response {
+        self.client()
+            .head(self.play_url(descriptor, None))
+            .send()
+            .await
+            .expect("the server answers")
     }
 
     pub async fn get(&self, path: &str) -> reqwest::Response {
@@ -416,7 +472,7 @@ pub fn origin(kind: &str, id: &str) -> Origin {
 
 pub fn descriptor(hash: InfoHash, choice: FileChoice, kind: &str, id: &str) -> PlayDescriptor {
     PlayDescriptor {
-        torrent: stremio_debrief::core::torrent::TorrentRef {
+        torrent: stremio_debrief::domain::torrent::TorrentRef {
             hash,
             choice,
             trackers: Vec::new(),

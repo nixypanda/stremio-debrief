@@ -1,17 +1,19 @@
 use std::io::IsTerminal;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use stremio_debrief::addons::Addons;
-use stremio_debrief::backend::AnyBackend;
-use stremio_debrief::backend::qbittorrent::QbitBackend;
+use stremio_debrief::app::Debrief;
 use stremio_debrief::config::{BackendConfig, Config};
-use stremio_debrief::http::router;
-use stremio_debrief::service::Debrief;
-use stremio_debrief::store::Store;
+use stremio_debrief::infra::addons::Addons;
+use stremio_debrief::infra::backends::AnyBackend;
+use stremio_debrief::infra::backends::native::{NativeBackend, NativeOptions};
+use stremio_debrief::infra::backends::qbittorrent::QbitBackend;
+use stremio_debrief::infra::persistence::sqlite::Store;
+use stremio_debrief::web::router;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
@@ -97,6 +99,22 @@ async fn run() -> Result<(), BoxError> {
                 config.cache_dir().to_path_buf(),
             ))
         }
+        BackendConfig::Native {
+            listen_port,
+            dht,
+            upnp,
+            max_streams,
+        } => AnyBackend::Native(
+            NativeBackend::start(NativeOptions {
+                listen: SocketAddr::from(([0, 0, 0, 0], *listen_port)),
+                dht: *dht,
+                upnp: *upnp,
+                max_streams: *max_streams,
+                state_dir: config.state_dir().to_path_buf(),
+                cache_dir: config.cache_dir().to_path_buf(),
+            })
+            .await?,
+        ),
     };
     let store = Store::open(&config.state_dir().join("state.db")).await?;
     restrict_state(&config)?;
@@ -129,6 +147,7 @@ async fn run() -> Result<(), BoxError> {
     });
     let _ = stop.send(());
     debrief.shutdown().await;
+    debrief.backend().shutdown().await;
     if tokio::time::timeout(SHUTDOWN_LIMIT, &mut serving)
         .await
         .is_err()

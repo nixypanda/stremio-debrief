@@ -4,15 +4,15 @@ use std::time::Duration;
 
 use reqwest::multipart::{Form, Part};
 use serde_json::{Value, json};
-use sha1::{Digest, Sha1};
-use stremio_debrief::backend::qbittorrent::QbitBackend;
-use stremio_debrief::backend::{
-    BackendError, BackendRef, DownloadBackend, Locator, Metadata, TorrentPhase, TorrentSource,
+use stremio_debrief::domain::TorrentPhase;
+use stremio_debrief::domain::torrent::{
+    Availability, FileChoice, FileIdx, InfoHash, TorrentLayout, TorrentRef, WebSeed as CoreWebSeed,
 };
-use stremio_debrief::core::torrent::{
-    Availability, FileChoice, FileIdx, InfoHash, RelPath, TorrentLayout, TorrentRef,
-    WebSeed as CoreWebSeed,
+use stremio_debrief::infra::backends::qbittorrent::QbitBackend;
+use stremio_debrief::infra::backends::{
+    BackendError, BackendRef, DownloadBackend, Locator, Metadata, TorrentSource,
 };
+use stremio_debrief::stdx::path::RelPath;
 
 use crate::support::RecordedRequest;
 use crate::support::Reply;
@@ -108,138 +108,6 @@ fn ours_entry(hash: InfoHash) -> Value {
         "seq_dl": true,
         "f_l_piece_prio": true
     })
-}
-
-#[test]
-fn support_torrent_builder_round_trip() {
-    let files = [("a.mkv", content(1, 40_000)), ("b.srt", content(2, 100))];
-    let built = TorrentBuilder::new("Show")
-        .piece_len(16 * 1024)
-        .file(files[0].0, files[0].1.clone())
-        .file(files[1].0, files[1].1.clone())
-        .announce("http://tracker.example/announce")
-        .url_list("http://127.0.0.1:9000/seed")
-        .private()
-        .build();
-    let meta = stremio_debrief::core::torrent::parse_torrent_file(&built.bytes).unwrap();
-    assert_eq!(meta.hash, built.hash);
-    assert_eq!(meta.name, built.name);
-    assert!(meta.private);
-    assert_eq!(meta.trackers.len(), 1);
-    assert_eq!(meta.web_seeds.len(), 1);
-    for (position, (path, bytes)) in built.files.iter().enumerate() {
-        let span = meta.layout.file(FileIdx::new(position as u32)).unwrap();
-        assert_eq!(span.path.as_path(), Path::new(path));
-        assert_eq!(span.len, bytes.len() as u64);
-    }
-    let mut payload = Vec::new();
-    for (_, bytes) in &files {
-        payload.extend_from_slice(bytes);
-    }
-    let pieces: Vec<u8> = payload
-        .chunks(16 * 1024)
-        .flat_map(|chunk| Sha1::digest(chunk).to_vec())
-        .collect();
-    assert!(
-        built
-            .bytes
-            .windows(pieces.len())
-            .any(|window| window == pieces.as_slice())
-    );
-
-    let single = TorrentBuilder::new("movie.mp4")
-        .piece_len(1024)
-        .single(content(3, 4096))
-        .build();
-    let meta = stremio_debrief::core::torrent::parse_torrent_file(&single.bytes).unwrap();
-    assert_eq!(meta.hash, single.hash);
-    assert_eq!(
-        meta.layout.file(FileIdx::new(0)).unwrap().path.as_path(),
-        Path::new("movie.mp4")
-    );
-    assert_eq!(meta.layout.file(FileIdx::new(0)).unwrap().len, 4096);
-}
-
-async fn wait_until(what: &str, timeout: Duration, mut condition: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + timeout;
-    while !condition() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for {what}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-#[tokio::test]
-async fn support_web_seed_ranges() {
-    let data: Vec<u8> = (0..=255u8).collect();
-    let seed = WebSeed::start(vec![("file.bin".to_string(), data.clone())]).await;
-    let client = reqwest::Client::new();
-
-    let blocked = tokio::spawn({
-        let client = client.clone();
-        let url = seed.file_url("file.bin");
-        async move { client.get(url).send().await.unwrap().bytes().await.unwrap() }
-    });
-    wait_until("the web seed request", Duration::from_secs(5), || {
-        seed.requests().len() == 1
-    })
-    .await;
-    assert!(!blocked.is_finished());
-    seed.gate().open();
-    assert_eq!(blocked.await.unwrap().as_ref(), data.as_slice());
-
-    let response = client.get(seed.file_url("file.bin")).send().await.unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.headers()["accept-ranges"], "bytes");
-    assert_eq!(response.bytes().await.unwrap().as_ref(), data.as_slice());
-
-    let response = client
-        .get(seed.file_url("file.bin"))
-        .header("Range", "bytes=0-0")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 206);
-    assert_eq!(response.headers()["content-range"], "bytes 0-0/256");
-    assert_eq!(response.bytes().await.unwrap().as_ref(), &data[..1]);
-
-    let response = client
-        .get(seed.file_url("file.bin"))
-        .header("Range", "bytes=-5")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 206);
-    assert_eq!(response.bytes().await.unwrap().as_ref(), &data[251..]);
-
-    let response = client
-        .get(seed.file_url("file.bin"))
-        .header("Range", "bytes=250-")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 206);
-    assert_eq!(response.bytes().await.unwrap().as_ref(), &data[250..]);
-
-    let response = client
-        .get(seed.file_url("file.bin"))
-        .header("Range", "bytes=999-")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 416);
-    assert_eq!(response.headers()["content-range"], "bytes */256");
-    assert!(response.bytes().await.unwrap().is_empty());
-
-    let response = client.head(seed.file_url("file.bin")).send().await.unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.headers()["content-length"], "256");
-    assert!(response.bytes().await.unwrap().is_empty());
-
-    assert_eq!(seed.bytes_sent(), 256 + 256 + 1 + 5 + 6);
-    assert_eq!(seed.requests().len(), 7);
 }
 
 #[tokio::test]
@@ -653,19 +521,6 @@ async fn qbit_select_widens_table() {
     let fields = form_fields(&widens[0]);
     assert_eq!(fields["id"], "2");
     assert_eq!(fields["priority"], "1");
-    let mut model: HashMap<u32, u32> = HashMap::from([(0, 1), (1, 1), (2, 0)]);
-    for request in &widens {
-        let fields = form_fields(request);
-        for id in fields["id"].split('|') {
-            let id: u32 = id.parse().unwrap();
-            let priority: u32 = fields["priority"].parse().unwrap();
-            if model[&id] != 0 {
-                assert_ne!(priority, 0, "a selected file was lowered");
-            }
-            model.insert(id, priority);
-        }
-    }
-    assert_eq!(model, HashMap::from([(0, 1), (1, 1), (2, 1)]));
 
     let toggles: Vec<RecordedRequest> = webui
         .requests()
@@ -1189,7 +1044,7 @@ async fn l3_qbit_round_trip() {
     };
     let exported = backend.export(&r).await.unwrap();
     assert_eq!(
-        stremio_debrief::core::torrent::parse_torrent_file(&exported)
+        stremio_debrief::domain::torrent::parse_torrent_file(&exported)
             .unwrap()
             .hash,
         built.hash

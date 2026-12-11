@@ -1,17 +1,25 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::io::SeekFrom;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
-use stremio_debrief::backend::{
-    BackendError, BackendFileStatus, BackendRef, BackendTorrentStatus, Capabilities,
-    DownloadBackend, Locator, Metadata, TorrentPhase, TorrentSource,
+use stremio_debrief::domain::torrent::{
+    Availability, ChosenFile, FileChoice, FileIdx, FileKey, InfoHash, PieceMap, TorrentLayout,
+    TorrentRef,
 };
-use stremio_debrief::core::torrent::{
-    Availability, ChosenFile, FileChoice, FileIdx, FileKey, InfoHash, PieceMap, RangeRequest,
-    RelPath, TorrentLayout, TorrentRef,
+use stremio_debrief::domain::{FileSnapshot, TorrentPhase, TorrentSnapshot};
+use stremio_debrief::infra::backends::{
+    BackendError, BackendRef, BackendStream, Capabilities, DownloadBackend, Locator, Metadata,
+    TorrentSource,
 };
+use stremio_debrief::stdx::measure::RangeRequest;
+use stremio_debrief::stdx::path::RelPath;
+use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
 
 use super::Gate;
 
@@ -30,6 +38,7 @@ pub enum FakeMethod {
     Deselect,
     Availability,
     Locate,
+    OpenStream,
     Status,
     Stop,
     Remove,
@@ -62,6 +71,7 @@ struct Torrent {
     incomplete_ext: bool,
     peers: u32,
     speed: u64,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl Torrent {
@@ -104,6 +114,7 @@ impl Torrent {
             incomplete_ext: false,
             peers: 0,
             speed: 0,
+            notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -143,7 +154,7 @@ impl Torrent {
         }
     }
 
-    fn status(&self) -> BackendTorrentStatus {
+    fn status(&self) -> TorrentSnapshot {
         let mut files = Vec::new();
         if let Some(layout) = &self.layout {
             let mut index = 0u32;
@@ -153,7 +164,7 @@ impl Torrent {
                     Some((downloaded, done)) => (*downloaded, *done),
                     None => (self.downloaded(idx), self.is_done(idx)),
                 };
-                files.push(BackendFileStatus {
+                files.push(FileSnapshot {
                     key: FileKey {
                         hash: self.hash,
                         idx,
@@ -165,7 +176,7 @@ impl Torrent {
                 index += 1;
             }
         }
-        BackendTorrentStatus {
+        TorrentSnapshot {
             hash: self.hash,
             peers: self.peers,
             speed: self.speed,
@@ -216,6 +227,7 @@ impl Torrent {
     fn release_to(&mut self, root: &Path, idx: FileIdx, target: u64) {
         self.write_prefix(root, idx, target);
         self.released.insert(idx, target);
+        self.notify.notify_waiters();
     }
 
     fn next_piece_end(&self, idx: FileIdx) -> Option<u64> {
@@ -310,12 +322,13 @@ struct Inner {
     cache_dir: PathBuf,
     capabilities: Mutex<Capabilities>,
     auto_complete: AtomicBool,
+    streaming: AtomicBool,
+    stream_parked: AtomicU64,
+    live_streams: AtomicU64,
     torrents: Mutex<HashMap<InfoHash, Torrent>>,
-    foreign: Mutex<HashSet<InfoHash>>,
     calls: Mutex<Vec<Call>>,
     ensures: Mutex<Vec<TorrentRef>>,
     removed: Mutex<Vec<(InfoHash, bool)>>,
-    exported: Mutex<Vec<InfoHash>>,
     next_failures: Mutex<Vec<(FakeMethod, BackendError)>>,
     all_failure: Mutex<Option<BackendError>>,
     hash_failures: Mutex<HashFailures>,
@@ -333,12 +346,13 @@ impl Inner {
                 sequential: true,
             }),
             auto_complete: AtomicBool::new(false),
+            streaming: AtomicBool::new(false),
+            stream_parked: AtomicU64::new(0),
+            live_streams: AtomicU64::new(0),
             torrents: Mutex::new(HashMap::new()),
-            foreign: Mutex::new(HashSet::new()),
             calls: Mutex::new(Vec::new()),
             ensures: Mutex::new(Vec::new()),
             removed: Mutex::new(Vec::new()),
-            exported: Mutex::new(Vec::new()),
             next_failures: Mutex::new(Vec::new()),
             all_failure: Mutex::new(None),
             hash_failures: Mutex::new(HashFailures::default()),
@@ -394,9 +408,6 @@ impl FakeBackend {
         if let Some(error) = self.take_failure(FakeMethod::Ensure) {
             return Err(error);
         }
-        if self.inner.foreign.lock().unwrap().contains(&t.hash) {
-            return Err(BackendError::ForeignTorrent);
-        }
         if let Some(error) = self
             .inner
             .hash_failures
@@ -413,7 +424,7 @@ impl FakeBackend {
         }
         let (layout, torrent) = match &src {
             TorrentSource::File(bytes) => {
-                match stremio_debrief::core::torrent::parse_torrent_file(bytes) {
+                match stremio_debrief::domain::torrent::parse_torrent_file(bytes) {
                     Ok(meta) => (Some(meta.layout), Some(bytes.clone())),
                     Err(_) => {
                         return Err(BackendError::Unavailable(
@@ -462,7 +473,6 @@ impl FakeBackend {
             .torrent
             .clone()
             .ok_or_else(|| BackendError::Unavailable("no .torrent bytes".to_string()))?;
-        self.inner.exported.lock().unwrap().push(hash);
         Ok(bytes)
     }
 
@@ -589,19 +599,14 @@ impl FakeBackend {
         Ok(Locator::LocalPath(path))
     }
 
-    fn statuses(&self) -> Vec<BackendTorrentStatus> {
-        let foreign = self.inner.foreign.lock().unwrap().clone();
+    fn statuses(&self) -> Vec<TorrentSnapshot> {
         let torrents = self.inner.torrents.lock().unwrap();
-        let mut out: Vec<BackendTorrentStatus> = torrents
-            .values()
-            .filter(|torrent| !foreign.contains(&torrent.hash))
-            .map(Torrent::status)
-            .collect();
+        let mut out: Vec<TorrentSnapshot> = torrents.values().map(Torrent::status).collect();
         out.sort_by_key(|status| status.hash);
         out
     }
 
-    async fn do_status(&self) -> Result<Vec<BackendTorrentStatus>, BackendError> {
+    async fn do_status(&self) -> Result<Vec<TorrentSnapshot>, BackendError> {
         self.record(FakeMethod::Status, None);
         if let Some(error) = self.take_failure(FakeMethod::Status) {
             return Err(error);
@@ -646,6 +651,140 @@ impl FakeBackend {
         self.inner.removed.lock().unwrap().push((hash, delete_data));
         Ok(())
     }
+
+    async fn do_open_stream(
+        &self,
+        r: &BackendRef,
+        f: &ChosenFile,
+        start: u64,
+    ) -> Result<Option<BackendStream>, BackendError> {
+        if !self.inner.streaming.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let hash = parse_ref(r);
+        self.record(FakeMethod::OpenStream, hash);
+        if let Some(error) = self.take_failure(FakeMethod::OpenStream) {
+            return Err(error);
+        }
+        let hash = hash.ok_or(BackendError::NotFound)?;
+        let (notify, incomplete) = {
+            let torrents = self.inner.torrents.lock().unwrap();
+            let torrent = torrents.get(&hash).ok_or(BackendError::NotFound)?;
+            (
+                torrent.notify.clone(),
+                torrent.incomplete_ext && !torrent.is_done(f.idx),
+            )
+        };
+        let mut path = self
+            .inner
+            .cache_dir
+            .join(hash.to_string())
+            .join(f.path.as_path());
+        if incomplete {
+            path = incomplete_path(&path);
+        }
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| BackendError::Unavailable(error.to_string()))?;
+        }
+        let mut file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .await
+            .map_err(|error| BackendError::Unavailable(error.to_string()))?;
+        file.seek(SeekFrom::Start(start))
+            .await
+            .map_err(|error| BackendError::Unavailable(error.to_string()))?;
+        self.inner.live_streams.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(Box::pin(StreamReader {
+            inner: self.inner.clone(),
+            hash,
+            idx: f.idx,
+            len: f.len().get(),
+            position: start,
+            notify,
+            file,
+            waiter: None,
+        })))
+    }
+}
+
+struct StreamReader {
+    inner: Arc<Inner>,
+    hash: InfoHash,
+    idx: FileIdx,
+    len: u64,
+    position: u64,
+    notify: Arc<tokio::sync::Notify>,
+    file: tokio::fs::File,
+    waiter: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl StreamReader {
+    fn available(&self) -> u64 {
+        let torrents = self.inner.torrents.lock().unwrap();
+        let released = torrents
+            .get(&self.hash)
+            .and_then(|torrent| torrent.released.get(&self.idx).copied())
+            .unwrap_or(0);
+        released.min(self.len).saturating_sub(self.position)
+    }
+}
+
+impl AsyncRead for StreamReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if this.available() > 0 {
+                this.waiter = None;
+                let before = buf.filled().len();
+                let poll = Pin::new(&mut this.file).poll_read(cx, buf);
+                if let Poll::Ready(Ok(())) = poll {
+                    this.position += (buf.filled().len() - before) as u64;
+                }
+                return poll;
+            }
+            if this.position >= this.len {
+                return Poll::Ready(Ok(()));
+            }
+            if this.waiter.is_none() {
+                let notify = this.notify.clone();
+                this.waiter = Some(Box::pin(async move {
+                    notify.notified().await;
+                }));
+            }
+            let ready = matches!(
+                this.waiter
+                    .as_mut()
+                    .expect("a waiter was just installed")
+                    .as_mut()
+                    .poll(cx),
+                Poll::Ready(())
+            );
+            if ready {
+                this.waiter = None;
+            } else if this.available() > 0 {
+                continue;
+            } else {
+                this.inner.stream_parked.fetch_add(1, Ordering::SeqCst);
+                return Poll::Pending;
+            }
+        }
+    }
+}
+
+impl Drop for StreamReader {
+    fn drop(&mut self) {
+        self.inner.live_streams.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn backend_ref(hash: InfoHash) -> BackendRef {
@@ -658,7 +797,7 @@ fn parse_ref(r: &BackendRef) -> Option<InfoHash> {
 
 impl FakeHandle {
     pub fn seed(&self, seed: SeedTorrent) -> InfoHash {
-        let meta = stremio_debrief::core::torrent::parse_torrent_file(&seed.torrent)
+        let meta = stremio_debrief::domain::torrent::parse_torrent_file(&seed.torrent)
             .expect("seed torrent parses");
         let file_count = (0u32..)
             .take_while(|index| meta.layout.file(FileIdx::new(*index)).is_some())
@@ -737,14 +876,6 @@ impl FakeHandle {
         }
     }
 
-    pub fn set_metadata_pending(&self, hash: InfoHash, pending: bool) {
-        if pending {
-            self.hold_metadata(hash);
-        } else {
-            self.release_metadata(hash);
-        }
-    }
-
     pub fn metadata_polls(&self, hash: InfoHash) -> u32 {
         self.inner
             .torrents
@@ -785,7 +916,7 @@ impl FakeHandle {
             .unwrap_or(true)
     }
 
-    pub fn release_bytes(&self, hash: InfoHash, idx: FileIdx, bytes: u64) {
+    pub fn release_to(&self, hash: InfoHash, idx: FileIdx, target: u64) {
         let root = self.inner.cache_dir.clone();
         let mut torrents = self.inner.torrents.lock().unwrap();
         let Some(torrent) = torrents.get_mut(&hash) else {
@@ -797,9 +928,7 @@ impl FakeHandle {
         let Some(len) = torrent.file_len(idx) else {
             return;
         };
-        let current = torrent.released.get(&idx).copied().unwrap_or(0);
-        let target = current.saturating_add(bytes).min(len);
-        torrent.release_to(&root, idx, target);
+        torrent.release_to(&root, idx, target.min(len));
     }
 
     pub fn arrive_pieces(&self, hash: InfoHash, count: usize) {
@@ -886,32 +1015,6 @@ impl FakeHandle {
         }
     }
 
-    pub fn have_pieces(&self, hash: InfoHash) -> usize {
-        let torrents = self.inner.torrents.lock().unwrap();
-        let Some(torrent) = torrents.get(&hash) else {
-            return 0;
-        };
-        let Some(layout) = &torrent.layout else {
-            return 0;
-        };
-        let mut pieces: HashMap<u32, bool> = HashMap::new();
-        for idx in &torrent.selected {
-            let Ok(chosen) = layout.choose(&FileChoice::Exact(*idx)) else {
-                continue;
-            };
-            let released = torrent.released.get(idx).copied().unwrap_or(0);
-            let done = torrent.completed.contains(idx) || released >= chosen.len().get();
-            for (piece, end) in piece_ends(&chosen) {
-                let have = done || released > end;
-                pieces
-                    .entry(piece)
-                    .and_modify(|value| *value &= have)
-                    .or_insert(have);
-            }
-        }
-        pieces.values().filter(|have| **have).count()
-    }
-
     pub fn fail_next(&self, method: FakeMethod, error: BackendError) {
         self.inner
             .next_failures
@@ -931,10 +1034,6 @@ impl FakeHandle {
             .unwrap()
             .ensure
             .insert(hash, error);
-    }
-
-    pub fn insert_foreign(&self, hash: InfoHash) {
-        self.inner.foreign.lock().unwrap().insert(hash);
     }
 
     pub fn drop_torrent(&self, hash: InfoHash) {
@@ -1008,6 +1107,18 @@ impl FakeHandle {
         self.inner.auto_complete.store(enabled, Ordering::SeqCst);
     }
 
+    pub fn set_streaming(&self, enabled: bool) {
+        self.inner.streaming.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn stream_parked(&self) -> u64 {
+        self.inner.stream_parked.load(Ordering::SeqCst)
+    }
+
+    pub fn live_streams(&self) -> u64 {
+        self.inner.live_streams.load(Ordering::SeqCst)
+    }
+
     pub fn ensures(&self) -> Vec<TorrentRef> {
         self.inner.ensures.lock().unwrap().clone()
     }
@@ -1046,15 +1157,7 @@ impl FakeHandle {
         self.removed()
     }
 
-    pub fn exported(&self) -> Vec<InfoHash> {
-        self.inner.exported.lock().unwrap().clone()
-    }
-
-    pub fn status_of(&self, hash: InfoHash) -> Option<BackendTorrentStatus> {
-        let foreign = self.inner.foreign.lock().unwrap().clone();
-        if foreign.contains(&hash) {
-            return None;
-        }
+    pub fn status_of(&self, hash: InfoHash) -> Option<TorrentSnapshot> {
         self.inner
             .torrents
             .lock()
@@ -1178,7 +1281,16 @@ impl DownloadBackend for FakeBackend {
         self.do_locate(r, f)
     }
 
-    async fn status(&self) -> Result<Vec<BackendTorrentStatus>, BackendError> {
+    async fn open_stream(
+        &self,
+        r: &BackendRef,
+        f: &ChosenFile,
+        start: u64,
+    ) -> Result<Option<BackendStream>, BackendError> {
+        self.do_open_stream(r, f, start).await
+    }
+
+    async fn status(&self) -> Result<Vec<TorrentSnapshot>, BackendError> {
         self.do_status().await
     }
 
