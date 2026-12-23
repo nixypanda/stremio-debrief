@@ -1,10 +1,20 @@
 {
   description = "stremio-debrief: local torrent cache and HTTP streamer for Stremio";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+    }:
     let
       systems = [
         "aarch64-darwin"
@@ -13,6 +23,19 @@
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       aws-lc-system = pkgs: import ./nix/aws-lc-system.nix { inherit pkgs; };
+      rustToolchain =
+        pkgs: (rust-overlay.lib.mkRustBin { } pkgs).fromRustupToolchainFile ./rust-toolchain.toml;
+      package =
+        pkgs:
+        let
+          toolchain = rustToolchain pkgs;
+        in
+        pkgs.callPackage ./nix/package.nix {
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = toolchain;
+            rustc = toolchain;
+          };
+        };
     in
     {
       formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
@@ -20,15 +43,11 @@
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
-            cargo
-            clippy
+            (rustToolchain pkgs)
             just
             nixfmt
             pkg-config
             qbittorrent-nox
-            rust-analyzer
-            rustc
-            rustfmt
           ];
           buildInputs = with pkgs; [
             aws-lc
@@ -39,12 +58,12 @@
       });
 
       packages = forAllSystems (pkgs: rec {
-        stremio-debrief = pkgs.callPackage ./nix/package.nix { };
+        stremio-debrief = package pkgs;
         default = stremio-debrief;
       });
 
       overlays.default = final: _: {
-        stremio-debrief = final.callPackage ./nix/package.nix { };
+        stremio-debrief = package final;
       };
 
       nixosModules.default = { pkgs, lib, ... }: {
